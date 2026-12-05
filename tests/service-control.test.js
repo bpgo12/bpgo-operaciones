@@ -47,7 +47,7 @@ async function harness(extraEnv) {
   } };
   const rows = sheetRows();
   const smartOlt = { onus: [
-    { unique_external_id: "SN0000OSCAR", name: "OSCAR PRUEBA SIETE", administrative_status: "Disabled" },
+    { unique_external_id: "SN0000OSCAR", name: "BP000099 - SIN000199 - OSCAR PRUEBA SIETE", administrative_status: "Disabled" },
     { unique_external_id: "SN0000MARIA", name: "MARIA NUNEZ PRUEBA", administrative_status: "Enabled" },
   ], enabled: [], refreshes: 0 };
   const realFetch = globalThis.fetch;

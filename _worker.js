@@ -5430,7 +5430,8 @@ function serviceControlMode(env) {
 }
 
 function normalizeServiceName(value) {
-  return String(value || "").replace(/\(.*?\)/g, " ").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z0-9]/g, "");
+  // SmartOLT a veces antepone el código del contrato: "BP000055 - SIN000079 - NOMBRE".
+  return String(value || "").replace(/^\s*BP\d+\s*-\s*SIN\d+\s*-\s*/i, "").replace(/\(.*?\)/g, " ").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
 function mikrotikNodeForSector(sector) {
