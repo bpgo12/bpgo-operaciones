@@ -237,6 +237,13 @@ async function harness(extraEnv) {
     assert.equal(rOk.status, 200, rOk.text);
     assert.match((await rCon.call("GET", "/api/mikrotik/cola?nodo=peleco", { token: "token-peleco-0123456789" })).text, /^\d+;reconnect;anapruebadosx;50MB$/);
     rCon.restore();
+    // Par fijado a mano ("planilla=>usuario"): sirve aunque el nombre sea muy distinto, pero solo si ese usuario existe en el router del nodo.
+    const rMan = await harness({ SERVICE_CONTROL_MODE: "reconnect", SERVICE_NAME_ACCEPT: JSON.stringify(["Ana Prueba Dos=>otronombrecualquiera", "Sofia Prueba Seis=>noexiste"]) });
+    await rMan.call("POST", "/api/mikrotik/usuarios?nodo=peleco", { token: "token-peleco-0123456789", body: "otronombrecualquiera;Moroso" });
+    assert.equal((await rMan.call("POST", "/api/servicios/reconectar", { bearer: rMan.session("admin"), body: { name: "Ana Prueba Dos" } })).status, 200);
+    assert.match((await rMan.call("GET", "/api/mikrotik/cola?nodo=peleco", { token: "token-peleco-0123456789" })).text, /^\d+;reconnect;otronombrecualquiera;50MB$/);
+    assert.equal((await rMan.call("POST", "/api/servicios/reconectar", { bearer: rMan.session("admin"), body: { name: "Sofia Prueba Seis" } })).status, 422, "un par que apunta a un usuario inexistente no hace nada");
+    rMan.restore();
     const otro = await typo({ SERVICE_NAME_ACCEPT: JSON.stringify(["Sofia Prueba Seis"]) });
     const no = await otro.call("POST", "/api/servicios/reconectar", { bearer: otro.session("admin"), body: { name: "Oscar Prueba Siete" } });
     assert.equal(no.status, 422, "aceptar a otro cliente no habilita este");

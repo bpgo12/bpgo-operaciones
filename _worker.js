@@ -5513,7 +5513,7 @@ function serviceSheetRows(rows, now = new Date()) {
 // Acepta una lista JSON (["Nombre", ...]) o nombres separados por ; o saltos de línea. Ignora BOM y espacios.
 function parseServiceNameAccept(env) {
   const raw = String(env?.SERVICE_NAME_ACCEPT || "").replace(/^﻿/, "").trim();
-  if (!raw) return { wanted: new Set(), error: null };
+  if (!raw) return { wanted: new Set(), forced: new Map(), error: null };
   let names;
   let error = null;
   try {
@@ -5524,12 +5524,23 @@ function parseServiceNameAccept(env) {
     names = raw.replace(/^\[|\]$/g, "").split(/[;\r\n]+|"\s*,\s*"/).map((item) => item.replace(/^[\s"']+|[\s"',]+$/g, ""));
     error = "SERVICE_NAME_ACCEPT no es JSON válido; se leyó como texto separado";
   }
-  return { wanted: new Set(names.map(normalizeServiceName).filter(Boolean)), error };
+  // "Nombre en planilla=>usuario del equipo" fija el par exacto (para casos donde el nombre difiere demasiado para sugerirlo).
+  const forced = new Map();
+  const plain = [];
+  for (const name of names) {
+    if (String(name).includes("=>")) {
+      const [left, right] = String(name).split("=>");
+      const leftKey = normalizeServiceName(left);
+      const rightKey = normalizeServiceName(right);
+      if (leftKey && rightKey) forced.set(leftKey, rightKey);
+    } else plain.push(name);
+  }
+  return { wanted: new Set(plain.map(normalizeServiceName).filter(Boolean)), forced, error };
 }
 
 async function applyServiceNameAliases(env, list) {
-  const { wanted } = parseServiceNameAccept(env);
-  if (!wanted.size) return [];
+  const { wanted, forced } = parseServiceNameAccept(env);
+  if (!wanted.size && !forced.size) return [];
   await ensureServiceControlTables(env);
   let onus = (await env.DB.prepare("SELECT name, name_key FROM smartolt_onus").all()).results || [];
   if (!onus.length && smartOltBase(env)) {
@@ -5540,6 +5551,16 @@ async function applyServiceNameAliases(env, list) {
   const result = [];
   const pairUp = (entries, devices) => {
     const seen = new Set();
+    // Pares fijados a mano: solo si el equipo existe y no pertenece ya a otro cliente de la planilla.
+    for (const item of entries) {
+      const deviceKey = forced.get(item.key);
+      const device = deviceKey ? devices.find((candidate) => candidate.key === deviceKey) : null;
+      if (!device || seen.has(item.key)) continue;
+      seen.add(item.key);
+      item.deviceKey = device.key;
+      result.push({ planilla: item.name, equipo: device.name, parecido: "manual" });
+    }
+    entries = entries.filter((item) => !forced.has(item.key));
     const missing = entries.filter((item) => !seen.has(item.key) && seen.add(item.key)).map((item) => ({ name: item.name, key: item.key }));
     const applied = suggestNameMatches(missing, devices).sugeridos.filter((pair) => wanted.has(pair.planillaKey));
     const byKey = new Map(applied.map((pair) => [pair.planillaKey, pair.equipoKey]));
