@@ -5510,10 +5510,25 @@ function serviceSheetRows(rows, now = new Date()) {
 
 // Equivalencias de nombre (solo corte/reconexión): SERVICE_NAME_ACCEPT es una lista JSON de nombres de la planilla cuyo parecido sugerido
 // con un equipo SmartOLT se acepta. El nombre del equipo lo decide el Worker (nunca se escribe a mano). Si no hay pareja clara, no se aplica nada.
+// Acepta una lista JSON (["Nombre", ...]) o nombres separados por ; o saltos de línea. Ignora BOM y espacios.
+function parseServiceNameAccept(env) {
+  const raw = String(env?.SERVICE_NAME_ACCEPT || "").replace(/^﻿/, "").trim();
+  if (!raw) return { wanted: new Set(), error: null };
+  let names;
+  let error = null;
+  try {
+    const parsed = JSON.parse(raw);
+    names = Array.isArray(parsed) ? parsed.map(String) : [];
+    if (!Array.isArray(parsed)) error = "SERVICE_NAME_ACCEPT no es una lista";
+  } catch {
+    names = raw.replace(/^\[|\]$/g, "").split(/[;\r\n]+|"\s*,\s*"/).map((item) => item.replace(/^[\s"']+|[\s"',]+$/g, ""));
+    error = "SERVICE_NAME_ACCEPT no es JSON válido; se leyó como texto separado";
+  }
+  return { wanted: new Set(names.map(normalizeServiceName).filter(Boolean)), error };
+}
+
 async function applyServiceNameAliases(env, list) {
-  let accepted;
-  try { accepted = JSON.parse(String(env?.SERVICE_NAME_ACCEPT || "[]")); } catch { return []; }
-  const wanted = new Set((Array.isArray(accepted) ? accepted : []).map(normalizeServiceName).filter(Boolean));
+  const { wanted } = parseServiceNameAccept(env);
   if (!wanted.size) return [];
   await ensureServiceControlTables(env);
   let onus = (await env.DB.prepare("SELECT name, name_key FROM smartolt_onus").all()).results || [];
@@ -5802,7 +5817,7 @@ async function handleServiceControlRoute(request, env, url, ctx) {
         morosos: routerUsers.filter((user) => String(user.profile).toLowerCase() === MIKROTIK_MORA_PROFILE).length }];
     }));
     return json({ ok: true, mode: serviceControlMode(env), autoReconnect: String(env.SERVICE_AUTO_RECONNECT || "").toLowerCase() === "true", mikrotik: nodeReport,
-      smartolt: { ...smartOlt, equivalenciasAplicadas: equivalencias, enPlanilla: so.length, onus: onus.length, deshabilitadas: onus.filter((onu) => onu.admin_status === "disabled").length,
+      smartolt: { ...smartOlt, equivalenciasConfiguradas: (() => { const parsed = parseServiceNameAccept(env); return { nombres: parsed.wanted.size, aviso: parsed.error }; })(), equivalenciasAplicadas: equivalencias, enPlanilla: so.length, onus: onus.length, deshabilitadas: onus.filter((onu) => onu.admin_status === "disabled").length,
         sinOnu: onus.length ? so.filter((item) => !onuKeys.has(item.deviceKey)).map((item) => item.name) : [],
         onuSinPlanilla: onus.length ? onus.filter((onu) => !active.some((item) => item.deviceKey === onu.name_key)).map((onu) => onu.name) : [],
         cruces: onus.length ? suggestNameMatches(so.filter((item) => !onuKeys.has(item.deviceKey)).map((item) => ({ name: item.name, key: item.deviceKey })),

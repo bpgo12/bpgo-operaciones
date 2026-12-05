@@ -209,6 +209,12 @@ async function harness(extraEnv) {
     const diag = (await con.call("GET", "/api/servicios/diagnostico?refrescar=1", { bearer: con.session("super_admin") })).json;
     assert.equal(diag.smartolt.equivalenciasAplicadas.length, 1);
     con.restore();
+    const texto = await typo({ SERVICE_NAME_ACCEPT: "﻿Oscar Prueba Siete; Otro Cliente" });
+    const leido = await texto.call("POST", "/api/servicios/reconectar", { bearer: texto.session("admin"), body: { name: "Oscar Prueba Siete" } });
+    assert.equal(leido.status, 200, "una lista escrita como texto (con BOM) también se entiende");
+    const aviso = (await texto.call("GET", "/api/servicios/diagnostico", { bearer: texto.session("super_admin") })).json;
+    assert.equal(aviso.smartolt.equivalenciasConfiguradas.nombres, 2);
+    texto.restore();
     const otro = await typo({ SERVICE_NAME_ACCEPT: JSON.stringify(["Sofia Prueba Seis"]) });
     const no = await otro.call("POST", "/api/servicios/reconectar", { bearer: otro.session("admin"), body: { name: "Oscar Prueba Siete" } });
     assert.equal(no.status, 422, "aceptar a otro cliente no habilita este");
