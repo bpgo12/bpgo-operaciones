@@ -1,0 +1,245 @@
+"use strict";
+
+// Control de servicio (reconexión MikroTik por cola y SmartOLT por API) contra el Worker real con una base en memoria. Todos los datos son inventados.
+const assert = require("node:assert/strict");
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+
+const workerSource = fs.readFileSync(path.join(__dirname, "..", "_worker.js"), "utf8");
+const tmpFile = path.join(os.tmpdir(), `bpgo-worker-service-test-${process.pid}.mjs`);
+fs.writeFileSync(tmpFile, workerSource);
+
+const MONTHS = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
+const chile = new Intl.DateTimeFormat("en-CA", { timeZone: "America/Santiago", year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date())
+  .reduce((acc, part) => ({ ...acc, [part.type]: part.value }), {});
+const currentMonth = MONTHS[Number(chile.month) - 1];
+const SECRET = "secreto-de-prueba-0123456789";
+const TOKENS = JSON.stringify({ peleco: "token-peleco-0123456789", trangilboro: "token-trangilboro-0123456789" });
+
+function sheetRows() {
+  return [
+    ["ID del Cliente", "Nombre del Cliente", "rut", "Dirección", "SECTOR", "Teléfono", "Plan Contratado", "MONTO TOTAL", "Fecha de Registro", currentMonth, "ESTADO BPGO"],
+    ["1", "JUAN PRUEBA UNO", "11.111.111-1", "A", "PELECO", "911110001", "BASICO 30MB", "$18.000", "10/01/2025", "SUSPENDIDO", "ACTIVO"],
+    ["2", "ANA PRUEBA DOS", "22.222.222-2", "A", "PELECO", "922220002", "FULL 50MB", "$25.000", "10/01/2025", "PAGADO", "ACTIVO"],
+    ["3", "LUIS PRUEBA TRES", "33.333.333-3", "A", "TRANGILBORO", "933330003", "BASICO 30MB", "$18.000", "10/01/2025", "PAGADO", "ACTIVO"],
+    ["4", "MARIA ÑUÑEZ PRUEBA (CASA)", "44.444.444-4", "A", "CAYUCUPIL", "944440004", "BASICO 100MB", "$18.000", "10/01/2025", "PAGADO", "ACTIVO"],
+    ["5", "PEDRO PRUEBA CINCO", "55.555.555-5", "A", "PELECO", "955550005", "BASICO 30MB", "$18.000", "10/01/2025", "", "CORTADO"],
+    ["6", "SOFIA PRUEBA SEIS", "66.666.666-6", "A", "PELECO", "966660006", "PLAN RARO", "$18.000", "10/01/2025", "", "ACTIVO"],
+    ["7", "OSCAR PRUEBA SIETE", "77.777.777-7", "A", "CAYUCUPIL", "977770007", "BASICO 100MB", "$18.000", "10/01/2025", "PAGADO", "ACTIVO"],
+  ];
+}
+
+let harnessCount = 0;
+async function harness(extraEnv) {
+  const { DatabaseSync } = require("node:sqlite");
+  harnessCount += 1;
+  const worker = (await import("file:///" + tmpFile.replace(/\\/g, "/") + "?v=" + harnessCount)).default;
+  const sqlite = new DatabaseSync(":memory:");
+  const db = { prepare(sql) {
+    const wrap = (args) => ({
+      async first() { return sqlite.prepare(sql).get(...args) ?? null; },
+      async all() { return { results: sqlite.prepare(sql).all(...args) }; },
+      async run() { const info = sqlite.prepare(sql).run(...args); return { meta: { changes: Number(info.changes) }, success: true }; },
+    });
+    return { bind: (...args) => wrap(args), ...wrap([]) };
+  } };
+  const rows = sheetRows();
+  const smartOlt = { onus: [
+    { unique_external_id: "SN0000OSCAR", name: "OSCAR PRUEBA SIETE", administrative_status: "Disabled" },
+    { unique_external_id: "SN0000MARIA", name: "MARIA NUNEZ PRUEBA", administrative_status: "Enabled" },
+  ], enabled: [], refreshes: 0 };
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options) => {
+    const u = String(url);
+    if (u.startsWith("https://script.example")) return new Response(JSON.stringify({ ok: true, rows }), { status: 200 });
+    if (u === "https://demo.smartolt.com/api/onu/get_all_onus_details") {
+      smartOlt.refreshes += 1;
+      assert.equal(options.headers["X-Token"], "clave-smartolt-de-prueba");
+      return new Response(JSON.stringify({ status: true, onus: smartOlt.onus }), { status: 200 });
+    }
+    if (u.startsWith("https://demo.smartolt.com/api/onu/enable/")) {
+      const id = decodeURIComponent(u.split("/").pop());
+      assert.equal(options.method, "POST");
+      smartOlt.enabled.push(id);
+      return new Response(JSON.stringify({ status: true, response: "ok" }), { status: 200 });
+    }
+    return new Response("{}", { status: 200 });
+  };
+  const env = { DB: db, OPERATIONS_ADMIN_SECRET: SECRET, SHEETS_SCRIPT_URL: "https://script.example/exec", SHEETS_SCRIPT_TOKEN: "t", MIKROTIK_QUEUE_TOKENS: TOKENS,
+    SMARTOLT_SUBDOMAIN: "demo", SMARTOLT_API_TOKEN: "clave-smartolt-de-prueba", WHATSAPP_ACCESS_TOKEN: "x", WHATSAPP_PHONE_NUMBER_ID: "1", WHATSAPP_WABA_ID: "1", ...extraEnv };
+  const ctx = { tasks: [], waitUntil(p) { this.tasks.push(p); } };
+  const b64 = (value) => Buffer.from(value).toString("base64").replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
+  const session = (role) => { const body = b64(JSON.stringify({ role, username: "prueba", exp: Date.now() + 600000 })); return `${body}.${b64(crypto.createHmac("sha256", SECRET).update(body).digest())}`; };
+  const call = async (method, pathname, { body, token, bearer } = {}) => {
+    const headers = {};
+    if (token) headers["x-token"] = token;
+    if (bearer) headers.authorization = `Bearer ${bearer}`;
+    const response = await worker.fetch(new Request(`https://operaciones.bpgo.cl${pathname}`, { method, headers, body: body === undefined ? undefined : typeof body === "string" ? body : JSON.stringify(body) }), env, ctx);
+    await Promise.all(ctx.tasks.splice(0));
+    const text = await response.text();
+    let json = null;
+    try { json = JSON.parse(text); } catch { /* texto plano */ }
+    return { status: response.status, text, json };
+  };
+  return { rows, sqlite, smartOlt, call, session, restore: () => { globalThis.fetch = realFetch; } };
+}
+
+(async () => {
+  // 1) Apagado por defecto: ni el panel ni los routers ejecutan nada.
+  {
+    const h = await harness({});
+    const admin = h.session("admin");
+    assert.equal((await h.call("GET", "/api/servicios/estado", { bearer: admin })).json.enabled, false);
+    const result = await h.call("POST", "/api/servicios/reconectar", { bearer: admin, body: { name: "Juan Prueba Uno", phone: "911110001" } });
+    assert.equal(result.status, 422);
+    assert.match(result.json.error, /apagado/);
+    assert.equal((await h.call("GET", "/api/mikrotik/cola?nodo=peleco", { token: "token-peleco-0123456789" })).text, "");
+    assert.equal(h.sqlite.prepare("SELECT COUNT(*) AS n FROM service_actions").get().n, 0);
+    h.restore();
+  }
+
+  // 2) Autorización: sin sesión el panel responde 401; el router necesita el token de SU nodo.
+  {
+    const h = await harness({ SERVICE_CONTROL_MODE: "reconnect" });
+    assert.equal((await h.call("GET", "/api/servicios/estado")).status, 401);
+    assert.equal((await h.call("POST", "/api/servicios/reconectar", { body: { name: "Juan Prueba Uno" } })).status, 401);
+    assert.equal((await h.call("GET", "/api/mikrotik/cola?nodo=peleco")).status, 401);
+    assert.equal((await h.call("GET", "/api/mikrotik/cola?nodo=peleco", { token: "token-trangilboro-0123456789" })).status, 401, "el token de otro nodo no sirve");
+    assert.equal((await h.call("GET", "/api/mikrotik/cola?nodo=lanalhue", { token: "token-peleco-0123456789" })).status, 401, "nodo sin token configurado");
+    assert.equal((await h.call("GET", "/api/mikrotik/cola?nodo=peleco", { token: "token-peleco-012345678X" })).status, 401);
+    h.restore();
+  }
+
+  // 3) MikroTik: el botón encola, el router lee la cola, aplica y confirma.
+  {
+    const h = await harness({ SERVICE_CONTROL_MODE: "reconnect" });
+    const admin = h.session("admin");
+    const result = await h.call("POST", "/api/servicios/reconectar", { bearer: admin, body: { name: "Juan Prueba Uno", phone: "911110001", sector: "Peleco" } });
+    assert.equal(result.status, 200, result.text);
+    assert.equal(result.json.results[0].system, "mikrotik");
+    assert.equal(result.json.results[0].profile, "30MB", "Peleco usa 30MB");
+    const again = await h.call("POST", "/api/servicios/reconectar", { bearer: admin, body: { name: "Juan Prueba Uno", phone: "911110001" } });
+    assert.equal(again.json.results[0].already, true, "no se duplica la orden pendiente");
+    assert.equal(h.sqlite.prepare("SELECT COUNT(*) AS n FROM service_actions").get().n, 1);
+    const queue = await h.call("GET", "/api/mikrotik/cola?nodo=peleco", { token: "token-peleco-0123456789" });
+    const id = result.json.results[0].actionId;
+    assert.equal(queue.text, `${id};reconnect;juanpruebauno;30MB`);
+    assert.equal((await h.call("GET", "/api/mikrotik/cola?nodo=trangilboro", { token: "token-trangilboro-0123456789" })).text, "", "otro nodo no ve la orden");
+    assert.equal((await h.call("GET", `/api/servicios/accion?id=${id}`, { bearer: admin })).json.action.status, "pending");
+    assert.equal((await h.call("POST", `/api/mikrotik/confirmar?nodo=peleco&id=${id}&ok=1`, { token: "token-peleco-0123456789" })).status, 200);
+    assert.equal((await h.call("GET", `/api/servicios/accion?id=${id}`, { bearer: admin })).json.action.status, "done");
+    assert.equal((await h.call("GET", "/api/mikrotik/cola?nodo=peleco", { token: "token-peleco-0123456789" })).text, "", "confirmada: sale de la cola");
+    h.restore();
+  }
+
+  // 4) Si el router informó su lista de usuarios, un nombre que no existe se avisa en vez de encolar; el nombre real del router se respeta.
+  {
+    const h = await harness({ SERVICE_CONTROL_MODE: "reconnect" });
+    const admin = h.session("admin");
+    assert.equal((await h.call("POST", "/api/mikrotik/usuarios?nodo=peleco", { token: "token-peleco-0123456789", body: "anapruebados;50MB,otrousuario;Moroso" })).json.stored, 2);
+    const missing = await h.call("POST", "/api/servicios/reconectar", { bearer: admin, body: { name: "Juan Prueba Uno", phone: "911110001" } });
+    assert.equal(missing.status, 422);
+    assert.match(missing.json.error, /No encontré el usuario "juanpruebauno"/);
+    const ok = await h.call("POST", "/api/servicios/reconectar", { bearer: admin, body: { name: "Ana Prueba Dos", phone: "922220002" } });
+    assert.equal(ok.json.results[0].profile, "50MB");
+    assert.equal((await h.call("GET", "/api/mikrotik/cola?nodo=peleco", { token: "token-peleco-0123456789" })).text.split(";")[2], "anapruebados");
+    h.restore();
+  }
+
+  // 5) Plan que no se entiende, y cliente que ya no es de BPGO: se rechaza sin tocar nada.
+  {
+    const h = await harness({ SERVICE_CONTROL_MODE: "reconnect" });
+    const admin = h.session("admin");
+    const raro = await h.call("POST", "/api/servicios/reconectar", { bearer: admin, body: { name: "Sofia Prueba Seis" } });
+    assert.match(raro.json.error, /No reconozco la velocidad del plan/);
+    const cortado = await h.call("POST", "/api/servicios/reconectar", { bearer: admin, body: { name: "Pedro Prueba Cinco" } });
+    assert.match(cortado.json.error, /ya no es parte de BPGO/);
+    assert.equal((await h.call("POST", "/api/servicios/reconectar", { bearer: admin, body: { name: "Nadie Que Exista" } })).status, 404);
+    assert.equal(h.sqlite.prepare("SELECT COUNT(*) AS n FROM service_actions").get().n, 0);
+    h.restore();
+  }
+
+  // 6) Fallo informado por el router: queda registrado y se avisa a Carlos.
+  {
+    const h = await harness({ SERVICE_CONTROL_MODE: "reconnect" });
+    const admin = h.session("admin");
+    const result = await h.call("POST", "/api/servicios/reconectar", { bearer: admin, body: { name: "Luis Prueba Tres" } });
+    const id = result.json.results[0].actionId;
+    assert.equal(result.json.results[0].profile, "30MEGAS", "Trangilboro usa 30MEGAS");
+    await h.call("POST", `/api/mikrotik/confirmar?nodo=trangilboro&id=${id}&ok=0&detalle=perfil%20no%20existe`, { token: "token-trangilboro-0123456789" });
+    const action = (await h.call("GET", `/api/servicios/accion?id=${id}`, { bearer: admin })).json.action;
+    assert.equal(action.status, "failed");
+    assert.equal(action.detail, "perfil no existe");
+    h.restore();
+  }
+
+  // 7) SmartOLT: se busca la ONU por nombre (tildes y paréntesis no importan) y se habilita solo la que está deshabilitada.
+  {
+    const h = await harness({ SERVICE_CONTROL_MODE: "reconnect" });
+    const admin = h.session("admin");
+    const oscar = await h.call("POST", "/api/servicios/reconectar", { bearer: admin, body: { name: "Oscar Prueba Siete" } });
+    assert.equal(oscar.status, 200, oscar.text);
+    assert.deepEqual(h.smartOlt.enabled, ["SN0000OSCAR"]);
+    assert.equal(oscar.json.results[0].enabled, 1);
+    const maria = await h.call("POST", "/api/servicios/reconectar", { bearer: admin, body: { name: "María Ñuñez Prueba (casa)" } });
+    assert.equal(maria.json.results[0].already, 1, "ya estaba habilitada: no se vuelve a habilitar");
+    assert.deepEqual(h.smartOlt.enabled, ["SN0000OSCAR"]);
+    assert.equal(h.smartOlt.refreshes, 1, "la lista de ONU se guarda; no se pide a SmartOLT en cada clic");
+    h.restore();
+  }
+
+  // 8) Reconexión automática: quien figura PAGADO y sigue en Moroso / ONU deshabilitada se reconecta; quien debe, no.
+  {
+    const h = await harness({ SERVICE_CONTROL_MODE: "reconnect", SERVICE_AUTO_RECONNECT: "true" });
+    await h.call("POST", "/api/mikrotik/usuarios?nodo=peleco", { token: "token-peleco-0123456789", body: "juanpruebauno;Moroso,anapruebados;Moroso,sofiapruebaseis;Moroso" });
+    // El latido del router dispara la revisión: Ana (PAGADO) vuelve; Juan (SUSPENDIDO) y Sofia (sin pago) no; Oscar (PAGADO, ONU deshabilitada) se habilita.
+    const queue = await h.call("GET", "/api/mikrotik/cola?nodo=peleco", { token: "token-peleco-0123456789" });
+    assert.equal(queue.text, "", "la primera consulta dispara la revisión; la orden aparece en la siguiente");
+    const next = await h.call("GET", "/api/mikrotik/cola?nodo=peleco", { token: "token-peleco-0123456789" });
+    assert.match(next.text, /^\d+;reconnect;anapruebados;50MB$/);
+    assert.deepEqual(h.smartOlt.enabled, ["SN0000OSCAR"]);
+    // Dentro de los 3 minutos no se vuelve a revisar.
+    const refreshes = h.smartOlt.refreshes;
+    await h.call("GET", "/api/mikrotik/cola?nodo=peleco", { token: "token-peleco-0123456789" });
+    assert.equal(h.smartOlt.refreshes, refreshes);
+    h.restore();
+  }
+  // Sin SERVICE_AUTO_RECONNECT no se reconecta nada solo.
+  {
+    const h = await harness({ SERVICE_CONTROL_MODE: "reconnect" });
+    await h.call("POST", "/api/mikrotik/usuarios?nodo=peleco", { token: "token-peleco-0123456789", body: "anapruebados;Moroso" });
+    await h.call("GET", "/api/mikrotik/cola?nodo=peleco", { token: "token-peleco-0123456789" });
+    assert.equal((await h.call("GET", "/api/mikrotik/cola?nodo=peleco", { token: "token-peleco-0123456789" })).text, "");
+    assert.deepEqual(h.smartOlt.enabled, []);
+    h.restore();
+  }
+
+  // 9) Diagnóstico (solo superadministrador): cruce planilla / router / SmartOLT.
+  {
+    const h = await harness({ SERVICE_CONTROL_MODE: "reconnect" });
+    await h.call("POST", "/api/mikrotik/usuarios?nodo=peleco", { token: "token-peleco-0123456789", body: "juanpruebauno;Moroso,anapruebados;50MB,usuarioextra;30MB" });
+    assert.equal((await h.call("GET", "/api/servicios/diagnostico", { bearer: h.session("admin") })).status, 403);
+    const diag = (await h.call("GET", "/api/servicios/diagnostico?refrescar=1", { bearer: h.session("super_admin") })).json;
+    assert.equal(diag.mikrotik.peleco.enRouter, 3);
+    assert.deepEqual(diag.mikrotik.peleco.sinPlanilla, ["usuarioextra"]);
+    assert.deepEqual(diag.mikrotik.peleco.sinUsuarioEnRouter, ["SOFIA PRUEBA SEIS"], "Pedro (CORTADO) no cuenta; Sofia no está en el router");
+    assert.equal(diag.mikrotik.peleco.morosos, 1);
+    assert.equal(diag.smartolt.onus, 2);
+    assert.equal(diag.smartolt.deshabilitadas, 1);
+    h.restore();
+  }
+
+  // 10) Sin token de SmartOLT: error claro y nada se ejecuta.
+  {
+    const h = await harness({ SERVICE_CONTROL_MODE: "reconnect", SMARTOLT_API_TOKEN: "" });
+    const result = await h.call("POST", "/api/servicios/reconectar", { bearer: h.session("admin"), body: { name: "Oscar Prueba Siete" } });
+    assert.equal(result.status, 422);
+    assert.match(result.json.error, /SmartOLT no está configurado/);
+    h.restore();
+  }
+
+  fs.rmSync(tmpFile, { force: true });
+  console.log("service control: ok");
+})().catch((error) => { fs.rmSync(tmpFile, { force: true }); console.error(error); process.exit(1); });

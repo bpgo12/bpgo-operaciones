@@ -5409,6 +5409,340 @@ async function sendBillingMessages(request, env) {
   return Response.json({ ok: failed === 0, sent, skipped, failed, excluded: excludedResults.length, excludedByReason, campaign, templateName, results });
 }
 
+// ===== Control de servicio: reconexión de clientes (2026-12-05) =====
+// Pedido de Carlos: botón "Reconectar" en Operaciones y reconexión automática al pagar. Nodos Lanalhue, Trangilboro, Peleco y Llenquehue: MikroTik
+// (usuario PPPoE = nombre y dos apellidos pegados, en minúsculas; el corte es el perfil "Moroso"). Resto: SmartOLT (la ONU se llama como el cliente).
+// SERVICE_CONTROL_MODE: "off" (por defecto: nada se ejecuta) o "reconnect" (reconexión manual). SERVICE_AUTO_RECONNECT="true" agrega la reconexión
+// automática de quien ya figura PAGADO y sigue cortado. Los MikroTik NO reciben órdenes: cada router consulta una cola (script con un token por nodo).
+const MIKROTIK_NODES = ["lanalhue", "trangilboro", "peleco", "llenquehue"];
+const MIKROTIK_MORA_PROFILE = "moroso";
+const MIKROTIK_DEFAULT_PROFILES = {
+  lanalhue: { 30: "30MEGAS", 50: "50MEGAS" }, trangilboro: { 30: "30MEGAS", 50: "50MEGAS" },
+  peleco: { 30: "30MB", 50: "50MB" }, llenquehue: { 30: "Plan30Mbps", 50: "Plan50Mbps" },
+};
+const SERVICE_ACTION_MAX_AGE_HOURS = 24;
+const SERVICE_RECONCILE_EVERY_MS = 3 * 60 * 1000;
+const SMARTOLT_REFRESH_EVERY_MS = 5 * 60 * 1000;
+let serviceTablesReady = false;
+
+function serviceControlMode(env) {
+  return String(env?.SERVICE_CONTROL_MODE || "off").trim().toLowerCase() === "reconnect" ? "reconnect" : "off";
+}
+
+function normalizeServiceName(value) {
+  return String(value || "").replace(/\(.*?\)/g, " ").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z0-9]/g, "");
+}
+
+function mikrotikNodeForSector(sector) {
+  const key = normalizeServiceName(sector);
+  return MIKROTIK_NODES.includes(key) ? key : null;
+}
+
+function planSpeedMbps(plan) {
+  const match = String(plan || "").match(/(\d{2,3})\s*(?:mb|mbps|megas?)\b/i);
+  return match ? Number(match[1]) : null;
+}
+
+function mikrotikProfileFor(env, node, speed) {
+  let custom = {};
+  try { custom = JSON.parse(String(env?.MIKROTIK_PROFILES || "{}")) || {}; } catch { custom = {}; }
+  return custom[node]?.[String(speed)] || MIKROTIK_DEFAULT_PROFILES[node]?.[speed] || null;
+}
+
+function serviceSheetRows(rows, now = new Date()) {
+  const headers = Array.isArray(rows?.[0]) ? rows[0].map(normalizeSheetHeader) : [];
+  const monthName = BILLING_MONTHS_ES[chileDateParts(now).month - 1];
+  const col = {
+    id: headers.indexOf("id del cliente"), name: headers.indexOf("nombre del cliente"), sector: headers.indexOf("sector"), phone: headers.indexOf("telefono"),
+    plan: headers.indexOf("plan contratado"), status: headers.indexOf("estado bpgo"),
+    month: headers.map((header, index) => (header === monthName ? index : -1)).filter((index) => index >= 0).pop() ?? -1,
+  };
+  if (col.name < 0 || col.sector < 0 || col.month < 0) return { ok: false, list: [] };
+  const cell = (row, index) => (index >= 0 ? String(row[index] ?? "").trim() : "");
+  const list = rows.slice(1).map((row, index) => {
+    const sector = cell(row, col.sector);
+    const plan = cell(row, col.plan);
+    return {
+      sheetRow: index + 2, id: cell(row, col.id), name: cell(row, col.name), key: normalizeServiceName(cell(row, col.name)), sector, node: mikrotikNodeForSector(sector),
+      phone: normalizeComparablePhone(cell(row, col.phone)), plan, speed: planSpeedMbps(plan), monthStatus: cell(row, col.month).toUpperCase(), accountStatus: cell(row, col.status).toUpperCase(),
+    };
+  }).filter((item) => item.name && item.key);
+  return { ok: true, list };
+}
+
+async function ensureServiceControlTables(env) {
+  if (serviceTablesReady) return;
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS service_actions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, service_key TEXT NOT NULL, customer_name TEXT, node TEXT, system TEXT NOT NULL, action TEXT NOT NULL,
+    username TEXT, target_profile TEXT, status TEXT NOT NULL DEFAULT 'pending', detail TEXT, requested_by TEXT,
+    created_at TEXT DEFAULT (datetime('now')), done_at TEXT)`).run();
+  await env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_service_actions_queue ON service_actions (system, node, status)").run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS mikrotik_users (node TEXT NOT NULL, username TEXT NOT NULL, profile TEXT, seen_at TEXT, PRIMARY KEY (node, username))`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS smartolt_onus (external_id TEXT PRIMARY KEY, name TEXT, name_key TEXT, admin_status TEXT, seen_at TEXT)`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS service_control_state (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)`).run();
+  serviceTablesReady = true;
+}
+
+function mikrotikTokenOk(env, node, token) {
+  let map = {};
+  try { map = JSON.parse(String(env?.MIKROTIK_QUEUE_TOKENS || "{}")) || {}; } catch { map = {}; }
+  const expected = String(map[node] || "");
+  const given = String(token || "");
+  if (expected.length < 16 || given.length !== expected.length) return false;
+  let diff = 0;
+  for (let index = 0; index < expected.length; index += 1) diff |= expected.charCodeAt(index) ^ given.charCodeAt(index);
+  return diff === 0;
+}
+
+function smartOltBase(env) {
+  const sub = String(env?.SMARTOLT_SUBDOMAIN || "").trim().toLowerCase().replace(/\.smartolt\.com.*$/, "").replace(/[^a-z0-9-]/g, "");
+  return sub && String(env?.SMARTOLT_API_TOKEN || "").trim() ? `https://${sub}.smartolt.com/api` : null;
+}
+
+async function smartOltCall(env, path, method = "GET") {
+  const base = smartOltBase(env);
+  if (!base) return { ok: false, error: "SmartOLT no está configurado." };
+  try {
+    const response = await fetch(`${base}${path}`, { method, headers: { "X-Token": String(env.SMARTOLT_API_TOKEN).trim() }, signal: AbortSignal.timeout(25000) });
+    const payload = await response.json().catch(() => null);
+    const status = payload?.status;
+    return { ok: response.ok && (status === undefined || status === true || status === "true" || status === 1), payload, httpStatus: response.status,
+      error: response.ok ? (payload?.error ? String(payload.error).slice(0, 120) : undefined) : `HTTP ${response.status}` };
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error).slice(0, 120) };
+  }
+}
+
+// Lista de ONU guardada en la base (SmartOLT limita get_all_onus_details a 15 llamadas por hora): se refresca como máximo cada 5 minutos.
+async function refreshSmartOltOnus(env, { force = false } = {}) {
+  await ensureServiceControlTables(env);
+  const last = await env.DB.prepare("SELECT value FROM service_control_state WHERE key = 'smartolt_refresh'").first();
+  if (!force && last && Date.now() - Number(last.value || 0) < SMARTOLT_REFRESH_EVERY_MS) return { ok: true, cached: true };
+  const result = await smartOltCall(env, "/onu/get_all_onus_details");
+  if (!result.ok) return { ok: false, error: result.error || "SmartOLT no respondió." };
+  const onus = result.payload?.onus || result.payload?.response || result.payload?.data || [];
+  if (!Array.isArray(onus) || !onus.length) return { ok: false, error: "SmartOLT respondió sin ONU (formato inesperado)." };
+  await env.DB.prepare("DELETE FROM smartolt_onus").run();
+  let stored = 0;
+  for (const onu of onus) {
+    const externalId = String(onu.unique_external_id || onu.onu_external_id || onu.sn || "").trim();
+    const name = String(onu.name || "").trim();
+    if (!externalId || !name) continue;
+    const admin = String(onu.administrative_status || onu.admin_state || "").trim().toLowerCase();
+    await env.DB.prepare("INSERT OR REPLACE INTO smartolt_onus (external_id, name, name_key, admin_status, seen_at) VALUES (?, ?, ?, ?, datetime('now'))")
+      .bind(externalId, name, normalizeServiceName(name), admin).run();
+    stored += 1;
+  }
+  await env.DB.prepare("INSERT INTO service_control_state (key, value, updated_at) VALUES ('smartolt_refresh', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
+    .bind(String(Date.now())).run();
+  return { ok: true, stored };
+}
+
+async function enableSmartOltOnu(env, externalId) {
+  const result = await smartOltCall(env, `/onu/enable/${encodeURIComponent(externalId)}`, "POST");
+  if (result.ok) await env.DB.prepare("UPDATE smartolt_onus SET admin_status = 'enabled' WHERE external_id = ?").bind(externalId).run().catch(() => null);
+  return result;
+}
+
+async function queueMikrotikReconnect(env, entry, actor) {
+  await ensureServiceControlTables(env);
+  const profile = mikrotikProfileFor(env, entry.node, entry.speed);
+  if (!profile) return { ok: false, error: `No reconozco la velocidad del plan "${entry.plan || "sin plan"}" para elegir el perfil.` };
+  const known = await env.DB.prepare("SELECT username FROM mikrotik_users WHERE node = ?").bind(entry.node).all();
+  const users = known.results || [];
+  const match = users.find((item) => normalizeServiceName(item.username) === entry.key);
+  if (users.length && !match) return { ok: false, error: `No encontré el usuario "${entry.key}" en el MikroTik de ${entry.node}. Revisa cómo está escrito el nombre.` };
+  const username = match?.username || entry.key;
+  const pending = await env.DB.prepare("SELECT id FROM service_actions WHERE system = 'mikrotik' AND node = ? AND username = ? AND action = 'reconnect' AND status = 'pending'").bind(entry.node, username).first();
+  if (pending) return { ok: true, queued: true, system: "mikrotik", node: entry.node, actionId: pending.id, profile, already: true };
+  await env.DB.prepare(`INSERT INTO service_actions (service_key, customer_name, node, system, action, username, target_profile, requested_by)
+    VALUES (?, ?, ?, 'mikrotik', 'reconnect', ?, ?, ?)`).bind(entry.key, entry.name, entry.node, username, profile, actor || "sistema").run();
+  const row = await env.DB.prepare("SELECT id FROM service_actions WHERE system = 'mikrotik' AND node = ? AND username = ? AND action = 'reconnect' AND status = 'pending' ORDER BY id DESC LIMIT 1").bind(entry.node, username).first();
+  return { ok: true, queued: true, system: "mikrotik", node: entry.node, actionId: row?.id, profile };
+}
+
+async function reconnectSmartOlt(env, entry, actor) {
+  await ensureServiceControlTables(env);
+  let onus = (await env.DB.prepare("SELECT external_id, name, admin_status FROM smartolt_onus WHERE name_key = ?").bind(entry.key).all()).results || [];
+  if (!onus.length) {
+    const refreshed = await refreshSmartOltOnus(env, { force: true });
+    if (!refreshed.ok) return { ok: false, error: refreshed.error };
+    onus = (await env.DB.prepare("SELECT external_id, name, admin_status FROM smartolt_onus WHERE name_key = ?").bind(entry.key).all()).results || [];
+  }
+  if (!onus.length) return { ok: false, error: `No encontré una ONU llamada "${entry.name}" en SmartOLT.` };
+  let enabled = 0;
+  let already = 0;
+  for (const onu of onus) {
+    if (onu.admin_status === "enabled") { already += 1; continue; }
+    const result = await enableSmartOltOnu(env, onu.external_id);
+    await env.DB.prepare("INSERT INTO service_actions (service_key, customer_name, node, system, action, username, status, detail, requested_by, done_at) VALUES (?, ?, ?, 'smartolt', 'reconnect', ?, ?, ?, ?, datetime('now'))")
+      .bind(entry.key, entry.name, entry.sector, onu.external_id, result.ok ? "done" : "failed", result.ok ? null : result.error || "error", actor || "sistema").run();
+    if (!result.ok) return { ok: false, error: `SmartOLT no habilitó la ONU: ${result.error || "error"}` };
+    enabled += 1;
+  }
+  return { ok: true, system: "smartolt", enabled, already };
+}
+
+async function reconnectService(env, entry, actor) {
+  if (serviceControlMode(env) === "off") return { ok: false, error: "El control de servicio está apagado." };
+  if (BILLING_HARD_CUT_PATTERN.test(entry.accountStatus)) return { ok: false, error: `El cliente figura ${entry.accountStatus}: ya no es parte de BPGO.` };
+  return entry.node ? queueMikrotikReconnect(env, entry, actor) : reconnectSmartOlt(env, entry, actor);
+}
+
+// Servicio de la planilla a partir de lo que muestra el panel (nombre, teléfono, sector): nunca se confía en que el navegador dé el nodo.
+async function findServiceEntries(env, { name, phone, sector }) {
+  const fresh = await fetchFreshBillingSource(env);
+  const sheet = serviceSheetRows(fresh.rows);
+  if (!sheet.ok) return { ok: false, error: "La planilla no tiene las columnas esperadas." };
+  const key = normalizeServiceName(name);
+  if (!key) return { ok: false, error: "Falta el nombre del cliente." };
+  let found = sheet.list.filter((item) => item.key === key);
+  const wantedPhone = normalizeComparablePhone(phone);
+  if (found.length > 1 && wantedPhone) {
+    const byPhone = found.filter((item) => item.phone === wantedPhone);
+    if (byPhone.length) found = byPhone;
+  }
+  if (found.length > 1 && sector) {
+    const bySector = found.filter((item) => normalizeServiceName(item.sector) === normalizeServiceName(sector));
+    if (bySector.length) found = bySector;
+  }
+  return found.length ? { ok: true, entries: found, sheet } : { ok: false, error: `No encontré a "${String(name).slice(0, 60)}" en la planilla.` };
+}
+
+// Quien ya figura PAGADO y sigue cortado (perfil Moroso o ONU deshabilitada) se reconecta solo. Con dryRun solo lista.
+async function reconcileServices(env, { dryRun = false } = {}) {
+  await ensureServiceControlTables(env);
+  const fresh = await fetchFreshBillingSource(env);
+  const sheet = serviceSheetRows(fresh.rows);
+  if (!sheet.ok) return { ok: false, error: "La planilla no tiene las columnas esperadas.", candidates: [] };
+  const byKey = new Map();
+  for (const item of sheet.list) byKey.set(item.key, [...(byKey.get(item.key) || []), item]);
+  const candidates = [];
+  const morosos = (await env.DB.prepare("SELECT node, username, profile FROM mikrotik_users").all()).results || [];
+  for (const user of morosos) {
+    if (String(user.profile || "").toLowerCase() !== MIKROTIK_MORA_PROFILE) continue;
+    const entries = (byKey.get(normalizeServiceName(user.username)) || []).filter((item) => item.node === user.node);
+    if (entries.length && entries.every((item) => item.monthStatus === "PAGADO" && !BILLING_HARD_CUT_PATTERN.test(item.accountStatus))) candidates.push({ entry: entries[0], system: "mikrotik" });
+  }
+  const disabled = (await env.DB.prepare("SELECT name_key FROM smartolt_onus WHERE admin_status = 'disabled'").all()).results || [];
+  for (const onu of disabled) {
+    const entries = (byKey.get(onu.name_key) || []).filter((item) => !item.node);
+    if (entries.length && entries.every((item) => item.monthStatus === "PAGADO" && !BILLING_HARD_CUT_PATTERN.test(item.accountStatus))) candidates.push({ entry: entries[0], system: "smartolt" });
+  }
+  if (dryRun) return { ok: true, candidates: candidates.map((item) => ({ name: item.entry.name, sector: item.entry.sector, system: item.system })) };
+  const done = [];
+  for (const candidate of candidates) {
+    const result = candidate.system === "mikrotik" ? await queueMikrotikReconnect(env, candidate.entry, "automático") : await reconnectSmartOlt(env, candidate.entry, "automático");
+    done.push({ name: candidate.entry.name, system: candidate.system, ok: result.ok, error: result.error });
+  }
+  return { ok: true, done };
+}
+
+// Los routers consultan la cola cada minuto: es el latido que dispara la reconexión automática (como máximo cada 3 minutos).
+async function maybeReconcileServices(env) {
+  if (serviceControlMode(env) === "off" || String(env.SERVICE_AUTO_RECONNECT || "").toLowerCase() !== "true") return null;
+  await ensureServiceControlTables(env);
+  const last = await env.DB.prepare("SELECT value FROM service_control_state WHERE key = 'reconcile'").first();
+  if (last && Date.now() - Number(last.value || 0) < SERVICE_RECONCILE_EVERY_MS) return null;
+  await env.DB.prepare("INSERT INTO service_control_state (key, value, updated_at) VALUES ('reconcile', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
+    .bind(String(Date.now())).run();
+  if (smartOltBase(env)) await refreshSmartOltOnus(env).catch(() => null);
+  return reconcileServices(env).catch(() => null);
+}
+
+async function handleServiceControlRoute(request, env, url, ctx) {
+  const path = url.pathname;
+  if (!path.startsWith("/api/servicios/") && !path.startsWith("/api/mikrotik/")) return null;
+  await ensureServiceControlTables(env);
+  const json = (body, status = 200) => Response.json(body, { status, headers: { "cache-control": "no-store" } });
+  // --- Routers MikroTik (token por nodo) ---
+  if (path.startsWith("/api/mikrotik/")) {
+    const node = String(url.searchParams.get("nodo") || "").toLowerCase();
+    if (!MIKROTIK_NODES.includes(node) || !mikrotikTokenOk(env, node, request.headers.get("x-token"))) return json({ ok: false, error: "No autorizado." }, 401);
+    if (path === "/api/mikrotik/cola" && request.method === "GET") {
+      await env.DB.prepare("UPDATE service_actions SET status = 'expired', detail = 'No se ejecutó en 24 horas.' WHERE system = 'mikrotik' AND status = 'pending' AND created_at < datetime('now', ?)")
+        .bind(`-${SERVICE_ACTION_MAX_AGE_HOURS} hours`).run().catch(() => null);
+      await env.DB.prepare("INSERT INTO service_control_state (key, value, updated_at) VALUES (?, ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
+        .bind(`router_seen:${node}`, String(Date.now())).run().catch(() => null);
+      if (serviceControlMode(env) === "off") return new Response("", { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
+      if (ctx?.waitUntil) ctx.waitUntil(maybeReconcileServices(env).catch(() => null));
+      const rows = (await env.DB.prepare("SELECT id, action, username, target_profile FROM service_actions WHERE system = 'mikrotik' AND node = ? AND status = 'pending' ORDER BY id LIMIT 20").bind(node).all()).results || [];
+      const safe = (value) => /^[A-Za-z0-9._-]+$/.test(String(value || ""));
+      const lines = rows.filter((row) => safe(row.username) && safe(row.target_profile)).map((row) => `${row.id};${row.action};${row.username};${row.target_profile}`);
+      return new Response(lines.join(","), { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
+    }
+    if (path === "/api/mikrotik/confirmar" && request.method === "POST") {
+      const id = Number(url.searchParams.get("id"));
+      const ok = url.searchParams.get("ok") === "1";
+      const detail = String(url.searchParams.get("detalle") || "").slice(0, 160);
+      const action = await env.DB.prepare("SELECT id, username, target_profile, customer_name FROM service_actions WHERE id = ? AND system = 'mikrotik' AND node = ? AND status = 'pending'").bind(id, node).first();
+      if (!action) return json({ ok: true, ignored: true });
+      await env.DB.prepare("UPDATE service_actions SET status = ?, detail = ?, done_at = datetime('now') WHERE id = ?").bind(ok ? "done" : "failed", detail || null, id).run();
+      if (ok) await env.DB.prepare("UPDATE mikrotik_users SET profile = ?, seen_at = datetime('now') WHERE node = ? AND username = ?").bind(action.target_profile, node, action.username).run().catch(() => null);
+      else {
+        const credentials = await getWhatsAppCredentials(env).catch(() => null);
+        if (credentials) await notifyStaff(env, credentials, "carlos", "Reconexión fallida", action.customer_name || action.username, "interno",
+          `El MikroTik de ${node} no pudo reconectar a ${action.username}: ${detail || "sin detalle"}. Revisa el usuario en el router.`, { sourceMessageId: `service-fail:${id}` }).catch(() => null);
+      }
+      return json({ ok: true });
+    }
+    if (path === "/api/mikrotik/usuarios" && request.method === "POST") {
+      const text = String((await request.text().catch(() => "")) || "").slice(0, 60000);
+      const users = text.split(",").map((item) => item.trim().split(";")).filter((parts) => /^[A-Za-z0-9._-]{2,80}$/.test(parts[0] || "")).map((parts) => ({ username: parts[0], profile: String(parts[1] || "").slice(0, 60) }));
+      if (!users.length) return json({ ok: false, error: "Lista vacía." }, 400);
+      await env.DB.prepare("DELETE FROM mikrotik_users WHERE node = ?").bind(node).run();
+      for (const user of users) await env.DB.prepare("INSERT OR REPLACE INTO mikrotik_users (node, username, profile, seen_at) VALUES (?, ?, ?, datetime('now'))").bind(node, user.username, user.profile).run();
+      return json({ ok: true, stored: users.length });
+    }
+    return json({ ok: false, error: "No encontrado." }, 404);
+  }
+  // --- Panel de Operaciones (sesión) ---
+  const session = await readSession(request, env.OPERATIONS_ADMIN_SECRET);
+  if (!session) return json({ ok: false, error: "Sesion no autorizada." }, 401);
+  if (path === "/api/servicios/estado" && request.method === "GET") return json({ ok: true, enabled: serviceControlMode(env) !== "off", mode: serviceControlMode(env) });
+  if (path === "/api/servicios/reconectar" && request.method === "POST") {
+    const body = await request.json().catch(() => null);
+    const found = await findServiceEntries(env, { name: body?.name, phone: body?.phone, sector: body?.sector }).catch((error) => ({ ok: false, error: String(error?.message || error).slice(0, 160) }));
+    if (!found.ok) return json(found, 404);
+    const results = [];
+    for (const entry of found.entries) results.push({ name: entry.name, ...(await reconnectService(env, entry, session.username || session.role || "panel")) });
+    const failed = results.find((item) => !item.ok);
+    return json({ ok: !failed, results, error: failed?.error }, failed ? 422 : 200);
+  }
+  if (path === "/api/servicios/accion" && request.method === "GET") {
+    const action = await env.DB.prepare("SELECT id, status, detail, node, username, target_profile, created_at, done_at FROM service_actions WHERE id = ?").bind(Number(url.searchParams.get("id"))).first();
+    return action ? json({ ok: true, action }) : json({ ok: false, error: "No encontrada." }, 404);
+  }
+  if (path === "/api/servicios/diagnostico" && request.method === "GET") {
+    if (session.role !== "super_admin") return json({ ok: false, error: "Solo un superadministrador." }, 403);
+    const fresh = await fetchFreshBillingSource(env).catch(() => null);
+    const sheet = fresh ? serviceSheetRows(fresh.rows) : { ok: false, list: [] };
+    if (!sheet.ok) return json({ ok: false, error: "No se pudo leer la planilla." }, 502);
+    let smartOlt = { configured: Boolean(smartOltBase(env)) };
+    if (url.searchParams.get("refrescar") === "1" && smartOlt.configured) smartOlt = { ...smartOlt, refresh: await refreshSmartOltOnus(env, { force: true }) };
+    const active = sheet.list.filter((item) => !BILLING_HARD_CUT_PATTERN.test(item.accountStatus));
+    const users = (await env.DB.prepare("SELECT node, username, profile FROM mikrotik_users").all()).results || [];
+    const onus = (await env.DB.prepare("SELECT name, name_key, admin_status FROM smartolt_onus").all()).results || [];
+    const userKeys = new Set(users.map((user) => `${user.node}:${normalizeServiceName(user.username)}`));
+    const onuKeys = new Set(onus.map((onu) => onu.name_key));
+    const mk = active.filter((item) => item.node);
+    const so = active.filter((item) => !item.node);
+    const nodeReport = Object.fromEntries(MIKROTIK_NODES.map((node) => {
+      const sheetKeys = new Set(mk.filter((item) => item.node === node).map((item) => item.key));
+      const routerUsers = users.filter((user) => user.node === node);
+      return [node, { enPlanilla: sheetKeys.size, enRouter: routerUsers.length,
+        sinUsuarioEnRouter: mk.filter((item) => item.node === node && routerUsers.length && !userKeys.has(`${node}:${item.key}`)).map((item) => item.name),
+        sinPlanilla: routerUsers.filter((user) => !sheetKeys.has(normalizeServiceName(user.username))).map((user) => user.username),
+        morosos: routerUsers.filter((user) => String(user.profile).toLowerCase() === MIKROTIK_MORA_PROFILE).length }];
+    }));
+    return json({ ok: true, mode: serviceControlMode(env), autoReconnect: String(env.SERVICE_AUTO_RECONNECT || "").toLowerCase() === "true", mikrotik: nodeReport,
+      smartolt: { ...smartOlt, enPlanilla: so.length, onus: onus.length, deshabilitadas: onus.filter((onu) => onu.admin_status === "disabled").length,
+        sinOnu: onus.length ? so.filter((item) => !onuKeys.has(item.key)).map((item) => item.name) : [] },
+      reconectariaAuto: (await reconcileServices(env, { dryRun: true }).catch(() => ({ candidates: [] }))).candidates });
+  }
+  return json({ ok: false, error: "No encontrado." }, 404);
+}
+
 // Motivos (mismos que la cobranza automática) por los que un cliente NO recibe el recordatorio de cobranza.
 const BILLING_EXCLUSION_LABELS = {
   inactive_or_suspended: "Excluido: CORTADO/RETIRADO en la planilla (ya no es parte de BPGO)",
@@ -6409,6 +6743,10 @@ export default {
         billingTemplatesError: billingTemplateStatus.ok ? null : billingTemplateStatus.error,
       });
     }
+
+    // Control de servicio (reconexión): rutas de los routers MikroTik (token por nodo) y del panel (sesión).
+    const serviceResponse = await handleServiceControlRoute(request, env, url, ctx);
+    if (serviceResponse) return serviceResponse;
 
     // Las planillas de Google (clientes, direcciones, teléfonos, RUT, pagos) solo para sesiones de Operaciones.
     // El frontend envía la cookie bpgo_session automáticamente; la cobranza automática lee STABLE_BACKEND

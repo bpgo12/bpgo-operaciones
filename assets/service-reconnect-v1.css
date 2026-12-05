@@ -1,0 +1,20 @@
+.svc-note {
+  display: block;
+  margin-top: 6px;
+  font-size: 0.85rem;
+  color: #4b5b57;
+}
+
+.svc-note[data-kind="ok"] {
+  color: #0b6b4f;
+  font-weight: 600;
+}
+
+.svc-note[data-kind="error"] {
+  color: #a32424;
+  font-weight: 600;
+}
+
+.svc-note[data-kind="warn"] {
+  color: #8a5a00;
+}
