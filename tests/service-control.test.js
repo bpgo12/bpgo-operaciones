@@ -223,6 +223,20 @@ async function harness(extraEnv) {
     const aviso = (await texto.call("GET", "/api/servicios/diagnostico", { bearer: texto.session("super_admin") })).json;
     assert.equal(aviso.smartolt.equivalenciasConfiguradas.nombres, 2);
     texto.restore();
+    // MikroTik: el usuario PPPoE no lleva el segundo apellido; solo se acepta si el nombre de la planilla está en la lista.
+    const router = async (extra) => {
+      const h = await harness({ SERVICE_CONTROL_MODE: "reconnect", ...extra });
+      await h.call("POST", "/api/mikrotik/usuarios?nodo=peleco", { token: "token-peleco-0123456789", body: "anapruebadosx;Moroso" });
+      return h;
+    };
+    const rSin = await router({});
+    assert.equal((await rSin.call("POST", "/api/servicios/reconectar", { bearer: rSin.session("admin"), body: { name: "Ana Prueba Dos" } })).status, 422);
+    rSin.restore();
+    const rCon = await router({ SERVICE_NAME_ACCEPT: JSON.stringify(["Ana Prueba Dos"]) });
+    const rOk = await rCon.call("POST", "/api/servicios/reconectar", { bearer: rCon.session("admin"), body: { name: "Ana Prueba Dos" } });
+    assert.equal(rOk.status, 200, rOk.text);
+    assert.match((await rCon.call("GET", "/api/mikrotik/cola?nodo=peleco", { token: "token-peleco-0123456789" })).text, /^\d+;reconnect;anapruebadosx;50MB$/);
+    rCon.restore();
     const otro = await typo({ SERVICE_NAME_ACCEPT: JSON.stringify(["Sofia Prueba Seis"]) });
     const no = await otro.call("POST", "/api/servicios/reconectar", { bearer: otro.session("admin"), body: { name: "Oscar Prueba Siete" } });
     assert.equal(no.status, 422, "aceptar a otro cliente no habilita este");

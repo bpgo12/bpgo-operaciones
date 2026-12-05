@@ -5536,16 +5536,31 @@ async function applyServiceNameAliases(env, list) {
     await refreshSmartOltOnus(env, { force: true });
     onus = (await env.DB.prepare("SELECT name, name_key FROM smartolt_onus").all()).results || [];
   }
-  if (!onus.length) return [];
-  const onuKeys = new Set(onus.map((onu) => onu.name_key));
   const sheetKeys = new Set(list.map((item) => item.key));
-  const seen = new Set();
-  const missing = list.filter((item) => !item.node && !onuKeys.has(item.key) && !seen.has(item.key) && seen.add(item.key)).map((item) => ({ name: item.name, key: item.key }));
-  const candidates = onus.filter((onu) => !sheetKeys.has(onu.name_key)).map((onu) => ({ name: onu.name, key: onu.name_key }));
-  const applied = suggestNameMatches(missing, candidates).sugeridos.filter((pair) => wanted.has(pair.planillaKey));
-  const byKey = new Map(applied.map((pair) => [pair.planillaKey, pair.equipoKey]));
-  for (const item of list) if (byKey.has(item.key)) item.deviceKey = byKey.get(item.key);
-  return applied.map((pair) => ({ planilla: pair.planilla, equipo: pair.equipo, parecido: pair.parecido }));
+  const result = [];
+  const pairUp = (entries, devices) => {
+    const seen = new Set();
+    const missing = entries.filter((item) => !seen.has(item.key) && seen.add(item.key)).map((item) => ({ name: item.name, key: item.key }));
+    const applied = suggestNameMatches(missing, devices).sugeridos.filter((pair) => wanted.has(pair.planillaKey));
+    const byKey = new Map(applied.map((pair) => [pair.planillaKey, pair.equipoKey]));
+    for (const item of entries) if (byKey.has(item.key)) item.deviceKey = byKey.get(item.key);
+    for (const pair of applied) result.push({ planilla: pair.planilla, equipo: pair.equipo, parecido: pair.parecido });
+  };
+  // SmartOLT: ONU cuyo nombre no coincide con ningún cliente de la planilla.
+  if (onus.length) {
+    const onuKeys = new Set(onus.map((onu) => onu.name_key));
+    pairUp(list.filter((item) => !item.node && !onuKeys.has(item.key)),
+      onus.filter((onu) => !sheetKeys.has(onu.name_key)).map((onu) => ({ name: onu.name, key: onu.name_key })));
+  }
+  // MikroTik: usuario PPPoE del mismo nodo que no coincide con ningún cliente de la planilla.
+  const users = (await env.DB.prepare("SELECT node, username FROM mikrotik_users").all()).results || [];
+  for (const node of MIKROTIK_NODES) {
+    const nodeUsers = users.filter((user) => user.node === node).map((user) => ({ name: user.username, key: normalizeServiceName(user.username) }));
+    if (!nodeUsers.length) continue;
+    const userKeys = new Set(nodeUsers.map((user) => user.key));
+    pairUp(list.filter((item) => item.node === node && !userKeys.has(item.key)), nodeUsers.filter((user) => !sheetKeys.has(user.key)));
+  }
+  return result;
 }
 
 async function ensureServiceControlTables(env) {
@@ -5814,7 +5829,10 @@ async function handleServiceControlRoute(request, env, url, ctx) {
       return [node, { enPlanilla: sheetKeys.size, enRouter: routerUsers.length,
         sinUsuarioEnRouter: mk.filter((item) => item.node === node && routerUsers.length && !userKeys.has(`${node}:${item.deviceKey}`)).map((item) => item.name),
         sinPlanilla: routerUsers.filter((user) => !sheetKeys.has(normalizeServiceName(user.username))).map((user) => user.username),
-        morosos: routerUsers.filter((user) => String(user.profile).toLowerCase() === MIKROTIK_MORA_PROFILE).length }];
+        morosos: routerUsers.filter((user) => String(user.profile).toLowerCase() === MIKROTIK_MORA_PROFILE).length,
+        cruces: routerUsers.length ? suggestNameMatches(
+          mk.filter((item) => item.node === node && !userKeys.has(`${node}:${item.deviceKey}`)).map((item) => ({ name: item.name, key: item.deviceKey })),
+          routerUsers.filter((user) => !sheetKeys.has(normalizeServiceName(user.username))).map((user) => ({ name: user.username, key: normalizeServiceName(user.username) }))) : null }];
     }));
     return json({ ok: true, mode: serviceControlMode(env), autoReconnect: String(env.SERVICE_AUTO_RECONNECT || "").toLowerCase() === "true", mikrotik: nodeReport,
       smartolt: { ...smartOlt, equivalenciasConfiguradas: (() => { const parsed = parseServiceNameAccept(env); return { nombres: parsed.wanted.size, aviso: parsed.error }; })(), equivalenciasAplicadas: equivalencias, enPlanilla: so.length, onus: onus.length, deshabilitadas: onus.filter((onu) => onu.admin_status === "disabled").length,
