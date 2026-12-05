@@ -3858,7 +3858,8 @@ async function runBotForInboundMessages(env, changes) {
         if (webpayNotice) {
           const registered = await webpayPaymentIsRegistered(env, phone).catch(() => false);
           if (registered) {
-            await sendBotReply(env, credentials, phone, "La mensualidad consultada ya figura pagada. Si este aviso corresponde a un segundo pago, avísanos para revisarlo.", false);
+            // 2026-12-05: "ya figura pagada" lo leían como "ya habías pagado antes / pagaste dos veces". El aviso llega justo después de pagar: se confirma el pago recién hecho.
+            await sendBotReply(env, credentials, phone, `¡Gracias! 🙌 Recibimos tu pago por Webpay${webpayNotice.amount ? ` de $${webpayNotice.amount}` : ""} y ya quedó registrado ✅ Tu servicio está al día. Si tienes alguna duda, escríbenos.`, false);
             await ensureWhatsAppAutomationTable(env);
             await env.DB.prepare("UPDATE whatsapp_automation_cases SET status = 'dismissed', decision_note = ?, updated_at = datetime('now') WHERE source_message_id = ? AND status = 'suggested'")
               .bind(`Pago por Webpay ya registrado automáticamente en la planilla. Orden ${webpayNotice.order}.`, message.id).run().catch(() => null);

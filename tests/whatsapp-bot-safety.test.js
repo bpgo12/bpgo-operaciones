@@ -1011,7 +1011,10 @@ assert.match(worker, /"fundo anique", "rucanire", "huechicura", "canete"/);
 }
 assert.match(worker, /const registered = await webpayPaymentIsRegistered\(env, phone\)\.catch\(\(\) => false\);/);
 assert.match(worker, /return hits\.length === 1 && hits\[0\]\.reason === "paid";/);
-assert.match(worker, /La mensualidad consultada ya figura pagada/);
+// 2026-12-05: el cliente que acaba de pagar no debe leer "ya figura pagada" (suena a pago doble); se confirma el pago recién hecho.
+assert.doesNotMatch(worker, /La mensualidad consultada ya figura pagada/);
+assert.doesNotMatch(worker, /segundo pago, avísanos/);
+assert.match(worker, /Recibimos tu pago por Webpay\$\{webpayNotice\.amount \? ` de \$\$\{webpayNotice\.amount\}` : ""\} y ya quedó registrado ✅ Tu servicio está al día/);
 
 // 2026-10-20: la cobranza automática dependía solo del cron de GitHub (retrasos de 3-6 h). Respaldo desde los webhooks, con reclamo atómico por cliente.
 assert.match(worker, /async function runBillingAutomationIfDue\(env\)/);
