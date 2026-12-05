@@ -60,6 +60,7 @@ async function harness(extraEnv) {
     if (u.startsWith("https://script.example")) return new Response(JSON.stringify({ ok: true, rows }), { status: 200 });
     if (u === "https://demo.smartolt.com/api/onu/get_all_onus_details") {
       smartOlt.refreshes += 1;
+      if (smartOlt.fail429) return new Response("{}", { status: 429 });
       assert.equal(options.headers["X-Token"], "clave-smartolt-de-prueba");
       return new Response(JSON.stringify({ status: true, onus: smartOlt.onus }), { status: 200 });
     }
@@ -203,6 +204,20 @@ async function harness(extraEnv) {
     assert.equal(diag.smartolt.refresh.stored, 49);
     await h.call("GET", "/api/servicios/cortes", { bearer: h.session("admin") });
     assert.equal(h.smartOlt.refreshes, 1, "el refresco forzado reservó el turno: /cortes no vuelve a consultar SmartOLT");
+    h.restore();
+  }
+
+  // 7f) Si SmartOLT rechaza la consulta (HTTP 429), no se insiste cada minuto: el siguiente intento espera.
+  {
+    const h = await harness({ SERVICE_CONTROL_MODE: "reconnect" });
+    h.smartOlt.fail429 = true;
+    const admin = h.session("admin");
+    await h.call("GET", "/api/servicios/cortes", { bearer: admin });
+    const afterFirst = h.smartOlt.refreshes;
+    assert.equal(afterFirst, 1);
+    await h.call("GET", "/api/servicios/cortes", { bearer: admin });
+    await h.call("GET", "/api/servicios/cortes", { bearer: admin });
+    assert.equal(h.smartOlt.refreshes, afterFirst, "tras un rechazo no se vuelve a consultar de inmediato");
     h.restore();
   }
 

@@ -5636,7 +5636,8 @@ async function refreshSmartOltOnus(env, { force = false } = {}) {
   // Se reserva el turno antes de llamar a SmartOLT: así dos pantallas a la vez no lo consultan dos veces (límite de 15 consultas por hora).
   const claim = (value) => env.DB.prepare("INSERT INTO service_control_state (key, value, updated_at) VALUES ('smartolt_refresh', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at").bind(String(value)).run();
   await claim(Date.now());
-  const restore = () => claim(last ? last.value : 0).catch(() => null);
+  // Si SmartOLT falla o rechaza la consulta (por ejemplo HTTP 429 por exceso), no se insiste de inmediato: el próximo intento queda a 10 minutos.
+  const restore = () => claim(Date.now() + SMARTOLT_REFRESH_EVERY_MS).catch(() => null);
   const result = await smartOltCall(env, "/onu/get_all_onus_details");
   if (!result.ok) { await restore(); return { ok: false, error: result.error || "SmartOLT no respondió." }; }
   const onus = result.payload?.onus || result.payload?.response || result.payload?.data || [];
@@ -5849,7 +5850,7 @@ async function handleServiceControlRoute(request, env, url, ctx) {
       .filter((item) => (item.node ? morosos.has(`${item.node}:${item.deviceKey}`) : smartOltOk && disabled.has(item.deviceKey)))
       .map((item) => ({ name: item.name, key: item.key, phone: item.phone, sector: item.sector, system: item.node ? "mikrotik" : "smartolt" }));
     const data = { ok: true, enabled: true, cortes };
-    cutListCache = { at: Date.now(), data };
+    if (smartOltOk) cutListCache = { at: Date.now(), data };
     return json(data);
   }
   if (path === "/api/servicios/reconectar" && request.method === "POST") {
