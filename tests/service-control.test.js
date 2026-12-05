@@ -190,6 +190,18 @@ async function harness(extraEnv) {
     h.restore();
   }
 
+  // 7c) El panel puede traer un nombre viejo: sin coincidencia de nombre se usa el teléfono si identifica a un único servicio.
+  {
+    const h = await harness({ SERVICE_CONTROL_MODE: "reconnect" });
+    const admin = h.session("admin");
+    const byPhone = await h.call("POST", "/api/servicios/reconectar", { bearer: admin, body: { name: "Nombre Antiguo Del Cliente", phone: "56977770007" } });
+    assert.equal(byPhone.status, 200, byPhone.text);
+    assert.deepEqual(h.smartOlt.enabled, ["SN0000OSCAR"]);
+    const unknown = await h.call("POST", "/api/servicios/reconectar", { bearer: admin, body: { name: "Nombre Antiguo Del Cliente", phone: "56900000000" } });
+    assert.equal(unknown.status, 404, "teléfono desconocido: no se hace nada");
+    h.restore();
+  }
+
   // 7a) Usuarios PPPoE con espacios y tildes se aceptan (así se escriben "nombre + dos apellidos"); comillas, ; y $ nunca.
   {
     const h = await harness({ SERVICE_CONTROL_MODE: "reconnect" });

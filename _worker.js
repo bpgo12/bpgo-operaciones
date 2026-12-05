@@ -5713,6 +5713,11 @@ async function findServiceEntries(env, { name, phone, sector }) {
   if (!key) return { ok: false, error: "Falta el nombre del cliente." };
   let found = sheet.list.filter((item) => item.key === key);
   const wantedPhone = normalizeComparablePhone(phone);
+  // El panel puede mostrar un nombre anterior (antes de sincronizar con la planilla): sin coincidencia de nombre, vale el teléfono solo si identifica a un único servicio.
+  if (!found.length && wantedPhone) {
+    const byOnlyPhone = sheet.list.filter((item) => item.phone === wantedPhone);
+    if (byOnlyPhone.length === 1) found = byOnlyPhone;
+  }
   if (found.length > 1 && wantedPhone) {
     const byPhone = found.filter((item) => item.phone === wantedPhone);
     if (byPhone.length) found = byPhone;
