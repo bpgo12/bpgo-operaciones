@@ -5737,7 +5737,8 @@ async function handleServiceControlRoute(request, env, url, ctx) {
     }));
     return json({ ok: true, mode: serviceControlMode(env), autoReconnect: String(env.SERVICE_AUTO_RECONNECT || "").toLowerCase() === "true", mikrotik: nodeReport,
       smartolt: { ...smartOlt, enPlanilla: so.length, onus: onus.length, deshabilitadas: onus.filter((onu) => onu.admin_status === "disabled").length,
-        sinOnu: onus.length ? so.filter((item) => !onuKeys.has(item.key)).map((item) => item.name) : [] },
+        sinOnu: onus.length ? so.filter((item) => !onuKeys.has(item.key)).map((item) => item.name) : [],
+        onuSinPlanilla: onus.length ? onus.filter((onu) => !active.some((item) => item.key === onu.name_key)).map((onu) => onu.name) : [] },
       reconectariaAuto: (await reconcileServices(env, { dryRun: true }).catch(() => ({ candidates: [] }))).candidates });
   }
   return json({ ok: false, error: "No encontrado." }, 404);
