@@ -391,11 +391,11 @@ function extractAccountName(value) {
   name = name.replace(/^[.:,-]+\s*/, "").trim();
   // Caso real (2026-10-20, 56912000019): "Oscar Varela Solis, 12.345.678-5, mes de octubre 2026" se rechazó como nombre por traer RUT y mes.
   for (const loose of looseRutMatches(name)) name = name.replace(loose.raw, " ");
-  // "lucia paz.pastor..rut" / "Yo..lucia": los puntos entre palabras reemplazan espacios; "yo" / "soy" no son parte del nombre.
+  // "ana prueba.ejemplo..rut" / "Yo..ana": los puntos entre palabras reemplazan espacios; "yo" / "soy" no son parte del nombre.
   name = name.replace(/([A-Za-zÁÉÍÓÚÜÑáéíóúüñ])\.+(?=[A-Za-zÁÉÍÓÚÜÑáéíóúüñ])/g, "$1 ").replace(/^(?:yo|soy|me llamo)(?:\s+(?:soy|me llamo))?\s+(?=\S+\s+\S)/i, "");
   name = name
     .replace(/\b\d{1,2}\.?\d{3}\.?\d{3}-[\dkK]\b/g, " ")
-    .replace(/\brut\s*:?/gi, " ")
+    .replace(/\brut\b\s*:?/gi, " ")
     .replace(/,?\s*\b(?:pago )?(?:del? )?mes de [A-Za-zÁÉÍÓÚáéíóúñ]+(?: (?:de |del )?\d{4})?/gi, " ")
     .replace(/[,;]+/g, " ")
     .replace(/\s+/g, " ")
@@ -901,7 +901,8 @@ async function takeOverUnansweredHumanChats(env) {
     if (staffPhones.has(row.phone) || isClosingPleasantry(row.message_text)) continue;
     // Caso real (2026-11-11): el equipo confirmó el pago ("Hemos confirmado tu pago") y el cliente añadió "envío pago del mes en curso, gracias";
     // una hora después el bot lo retomó y empezó a pedirle el titular. Un aviso de pago posterior a esa confirmación no necesita bot.
-    if (hasExplicitPaymentIntent(row.message_text) && !String(row.message_text).includes("?")
+    // También un nombre o RUT suelto: es la respuesta a "¿a nombre de quién?" de un trámite que el equipo ya cerró a mano.
+    if ((hasExplicitPaymentIntent(row.message_text) || holderFromText(row.message_text, true)) && !String(row.message_text).includes("?")
       && await paymentConfirmedBeforeMessage(env, row.phone, row.created_at).catch(() => false)) continue;
     // OJO: runBotForInboundMessages ya hace su propio claim de `retake:<id>` (el id del mensaje sintético).
     // Si acá se reclamara ese mismo id, el bot lo vería como "ya procesado" y saltaría el mensaje: la sesión
@@ -2365,7 +2366,7 @@ function rutCheckDigitValid(body, dv) {
   return (rest === 11 ? "0" : rest === 10 ? "K" : String(rest)) === String(dv).toUpperCase();
 }
 
-// Caso real (2026-11-11): la clienta escribió "rut..5.503594.6." (puntos mal puestos) y el bot, sin reconocer el RUT,
+// Caso real (2026-11-11): la clienta escribió "rut..5.123456.1." (puntos mal puestos) y el bot, sin reconocer el RUT,
 // le pidió el titular de nuevo. Los RUT con puntuación irregular solo se aceptan si el dígito verificador cuadra.
 const LOOSE_RUT_PATTERN = /(?<!\d)(?<!\d\.)(\d{1,2}(?:\.?\d){6})(?:\s*-\s*|\s+|\.)?([0-9kK])(?!\d)/g;
 function looseRutMatches(value) {
@@ -2607,6 +2608,11 @@ async function handleReceiptFlowText(env, credentials, phone, text, message, pre
       return true;
     }
     if (answer === "yes") {
+      // Caso real (2026-12-05): el equipo confirmó el pago a mano y el bot, con la respuesta "Si" ya en proceso, igual preguntó el titular.
+      if (await humanTookOver(env, phone)) {
+        await env.DB.prepare("DELETE FROM whatsapp_receipt_flows WHERE phone = ?").bind(phone).run().catch(() => null);
+        return true;
+      }
       const holder = holderFromText(body);
       if (holder) { await completeReceiptFlow(env, credentials, phone, flow, holder, preferAudio); return true; }
       await touch("awaiting_name", 0);

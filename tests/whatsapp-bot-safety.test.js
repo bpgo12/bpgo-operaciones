@@ -401,8 +401,11 @@ assert.doesNotMatch(worker, /!mentionsServiceOutage\(action\.reason\)/);
   assert.equal(n("Oscar Varela Solis, 12.345.678-5, mes de octubre 2026"), "Oscar Varela Solis");
   assert.equal(n("Oscar Varela Solis, 12.345.678-5"), "Oscar Varela Solis");
   // 2026-11-11: puntos mal puestos y relleno ("Yo..", "rut..").
-  assert.equal(n("Yo..lucia paz.pastor..rut..5.503594.6."), "lucia paz pastor");
+  assert.equal(n("Yo..ana prueba.ejemplo..rut..5.123456.1."), "ana prueba ejemplo");
   assert.equal(ctx.api.isPlausibleAccountName("Yo soy la titular"), false);
+  // 2026-12-05: "Ruth" no es la palabra "rut" (antes quedaba "Ruth h Prueba Ejemplo").
+  assert.equal(n("Ruth Prueba Ejemplo"), "Ruth Prueba Ejemplo");
+  assert.equal(n("Ruth Pérez Soto, rut: 11.111.111-1"), "Ruth Pérez Soto");
   assert.equal(n("a nombre de Juan Pérez"), "Juan Pérez");
   assert.equal(ctx.api.isPlausibleAccountName(n("Oscar Varela Solis, 12.345.678-5, mes de octubre 2026")), true);
   assert.equal(ctx.api.isPlausibleAccountName(n("ya pagué")), false);

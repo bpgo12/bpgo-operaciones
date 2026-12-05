@@ -570,16 +570,16 @@ const goodReceipt = (overrides) => ({
     assert.ok(h.staffNotices().some((notice) => /sin respuesta al cliente|no se le escribió/.test(notice.summary)), "Carlos recibe el resultado");
     h.restore();
   }
-  // 24) Caso real 2026-11-11: "Yo..lucia paz.pastor..rut..5.503594.6." (puntos mal puestos) no se reconocía y el bot repetía la pregunta.
+  // 24) Caso real 2026-11-11: "Yo..ana prueba.ejemplo..rut..5.123456.1." (puntos mal puestos) no se reconocía y el bot repetía la pregunta.
   {
     const h = await harness({});
     h.setAi(goodReceipt());
     await h.image(client);
     await h.text(client, "Hola..envío pago del mes en curso..gracias..");
-    await h.text(client, "Yo..lucia paz.pastor..rut..5.503594.6.");
+    await h.text(client, "Yo..ana prueba.ejemplo..rut..5.123456.1.");
     const replies = h.lastTo(client);
     assert.ok(!replies.some((reply) => /Necesito el nombre del titular/.test(reply)), replies.join(" | "));
-    assert.match(replies.at(-1), /asociado a nombre de LUCIA PAZ PASTOR|asociado a nombre de 55035946/i);
+    assert.match(replies.at(-1), /asociado a nombre de ANA PRUEBA EJEMPLO|asociado a nombre de 51234561/i);
     h.restore();
   }
   // Pregunta el titular como máximo dos veces y luego pasa a una persona (antes eran tres, idénticas).
@@ -593,6 +593,18 @@ const goodReceipt = (overrides) => ({
     const asks = h.lastTo(client).filter((reply) => /Necesito el nombre del titular/.test(reply));
     assert.equal(asks.length, 1, "una sola repetición de la pregunta");
     assert.match(h.lastTo(client).at(-1), /agente va a revisar/);
+    h.restore();
+  }
+  // 24b) Caso real 2026-12-05: "Ruth Prueba Ejemplo" se rechazaba porque "Ruth" perdía "Rut" al limpiar el RUT y quedaba "Ruth h Prueba Ejemplo".
+  {
+    const h = await harness({});
+    h.setAi(goodReceipt());
+    await h.image(client);
+    await h.text(client, "Si");
+    await h.text(client, "Ruth Prueba Ejemplo");
+    const replies = h.lastTo(client);
+    assert.ok(!replies.some((reply) => /Necesito el nombre del titular/.test(reply)), replies.join(" | "));
+    assert.match(replies.at(-1), /asociado a nombre de Ruth Prueba Ejemplo/);
     h.restore();
   }
   // 25) Si el equipo ya tomó la conversación (confirmó el pago a mano) antes de que el bot responda a la imagen, el bot no pregunta nada.
