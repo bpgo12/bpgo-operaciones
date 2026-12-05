@@ -5457,7 +5457,7 @@ function suggestNameMatches(missing, candidates) {
     if (pair.score < 0.7 || usedLeft.has(pair.left.key) || usedRight.has(pair.right.key)) continue;
     usedLeft.add(pair.left.key);
     usedRight.add(pair.right.key);
-    matches.push({ planilla: pair.left.name, equipo: pair.right.name, parecido: Math.round(pair.score * 100) });
+    matches.push({ planilla: pair.left.name, equipo: pair.right.name, parecido: Math.round(pair.score * 100), planillaKey: pair.left.key, equipoKey: pair.right.key });
   }
   return {
     sugeridos: matches,
@@ -5501,11 +5501,36 @@ function serviceSheetRows(rows, now = new Date()) {
     const sector = cell(row, col.sector);
     const plan = cell(row, col.plan);
     return {
-      sheetRow: index + 2, id: cell(row, col.id), name: cell(row, col.name), key: normalizeServiceName(cell(row, col.name)), sector, node: mikrotikNodeForSector(sector),
+      sheetRow: index + 2, id: cell(row, col.id), name: cell(row, col.name), key: normalizeServiceName(cell(row, col.name)), deviceKey: normalizeServiceName(cell(row, col.name)), sector, node: mikrotikNodeForSector(sector),
       phone: normalizeComparablePhone(cell(row, col.phone)), plan, speed: planSpeedMbps(plan), monthStatus: cell(row, col.month).toUpperCase(), accountStatus: cell(row, col.status).toUpperCase(),
     };
   }).filter((item) => item.name && item.key);
   return { ok: true, list };
+}
+
+// Equivalencias de nombre (solo corte/reconexión): SERVICE_NAME_ACCEPT es una lista JSON de nombres de la planilla cuyo parecido sugerido
+// con un equipo SmartOLT se acepta. El nombre del equipo lo decide el Worker (nunca se escribe a mano). Si no hay pareja clara, no se aplica nada.
+async function applyServiceNameAliases(env, list) {
+  let accepted;
+  try { accepted = JSON.parse(String(env?.SERVICE_NAME_ACCEPT || "[]")); } catch { return []; }
+  const wanted = new Set((Array.isArray(accepted) ? accepted : []).map(normalizeServiceName).filter(Boolean));
+  if (!wanted.size) return [];
+  await ensureServiceControlTables(env);
+  let onus = (await env.DB.prepare("SELECT name, name_key FROM smartolt_onus").all()).results || [];
+  if (!onus.length && smartOltBase(env)) {
+    await refreshSmartOltOnus(env, { force: true });
+    onus = (await env.DB.prepare("SELECT name, name_key FROM smartolt_onus").all()).results || [];
+  }
+  if (!onus.length) return [];
+  const onuKeys = new Set(onus.map((onu) => onu.name_key));
+  const sheetKeys = new Set(list.map((item) => item.key));
+  const seen = new Set();
+  const missing = list.filter((item) => !item.node && !onuKeys.has(item.key) && !seen.has(item.key) && seen.add(item.key)).map((item) => ({ name: item.name, key: item.key }));
+  const candidates = onus.filter((onu) => !sheetKeys.has(onu.name_key)).map((onu) => ({ name: onu.name, key: onu.name_key }));
+  const applied = suggestNameMatches(missing, candidates).sugeridos.filter((pair) => wanted.has(pair.planillaKey));
+  const byKey = new Map(applied.map((pair) => [pair.planillaKey, pair.equipoKey]));
+  for (const item of list) if (byKey.has(item.key)) item.deviceKey = byKey.get(item.key);
+  return applied.map((pair) => ({ planilla: pair.planilla, equipo: pair.equipo, parecido: pair.parecido }));
 }
 
 async function ensureServiceControlTables(env) {
@@ -5588,9 +5613,9 @@ async function queueMikrotikReconnect(env, entry, actor) {
   if (!profile) return { ok: false, error: `No reconozco la velocidad del plan "${entry.plan || "sin plan"}" para elegir el perfil.` };
   const known = await env.DB.prepare("SELECT username FROM mikrotik_users WHERE node = ?").bind(entry.node).all();
   const users = known.results || [];
-  const match = users.find((item) => normalizeServiceName(item.username) === entry.key);
-  if (users.length && !match) return { ok: false, error: `No encontré el usuario "${entry.key}" en el MikroTik de ${entry.node}. Revisa cómo está escrito el nombre.` };
-  const username = match?.username || entry.key;
+  const match = users.find((item) => normalizeServiceName(item.username) === (entry.deviceKey || entry.key));
+  if (users.length && !match) return { ok: false, error: `No encontré el usuario "${entry.deviceKey || entry.key}" en el MikroTik de ${entry.node}. Revisa cómo está escrito el nombre.` };
+  const username = match?.username || entry.deviceKey || entry.key;
   const pending = await env.DB.prepare("SELECT id FROM service_actions WHERE system = 'mikrotik' AND node = ? AND username = ? AND action = 'reconnect' AND status = 'pending'").bind(entry.node, username).first();
   if (pending) return { ok: true, queued: true, system: "mikrotik", node: entry.node, actionId: pending.id, profile, already: true };
   await env.DB.prepare(`INSERT INTO service_actions (service_key, customer_name, node, system, action, username, target_profile, requested_by)
@@ -5601,11 +5626,11 @@ async function queueMikrotikReconnect(env, entry, actor) {
 
 async function reconnectSmartOlt(env, entry, actor) {
   await ensureServiceControlTables(env);
-  let onus = (await env.DB.prepare("SELECT external_id, name, admin_status FROM smartolt_onus WHERE name_key = ?").bind(entry.key).all()).results || [];
+  let onus = (await env.DB.prepare("SELECT external_id, name, admin_status FROM smartolt_onus WHERE name_key = ?").bind(entry.deviceKey || entry.key).all()).results || [];
   if (!onus.length) {
     const refreshed = await refreshSmartOltOnus(env, { force: true });
     if (!refreshed.ok) return { ok: false, error: refreshed.error };
-    onus = (await env.DB.prepare("SELECT external_id, name, admin_status FROM smartolt_onus WHERE name_key = ?").bind(entry.key).all()).results || [];
+    onus = (await env.DB.prepare("SELECT external_id, name, admin_status FROM smartolt_onus WHERE name_key = ?").bind(entry.deviceKey || entry.key).all()).results || [];
   }
   if (!onus.length) return { ok: false, error: `No encontré una ONU llamada "${entry.name}" en SmartOLT.` };
   let enabled = 0;
@@ -5632,6 +5657,7 @@ async function findServiceEntries(env, { name, phone, sector }) {
   const fresh = await fetchFreshBillingSource(env);
   const sheet = serviceSheetRows(fresh.rows);
   if (!sheet.ok) return { ok: false, error: "La planilla no tiene las columnas esperadas." };
+  await applyServiceNameAliases(env, sheet.list).catch(() => []);
   const key = normalizeServiceName(name);
   if (!key) return { ok: false, error: "Falta el nombre del cliente." };
   let found = sheet.list.filter((item) => item.key === key);
@@ -5653,8 +5679,9 @@ async function reconcileServices(env, { dryRun = false } = {}) {
   const fresh = await fetchFreshBillingSource(env);
   const sheet = serviceSheetRows(fresh.rows);
   if (!sheet.ok) return { ok: false, error: "La planilla no tiene las columnas esperadas.", candidates: [] };
+  await applyServiceNameAliases(env, sheet.list).catch(() => []);
   const byKey = new Map();
-  for (const item of sheet.list) byKey.set(item.key, [...(byKey.get(item.key) || []), item]);
+  for (const item of sheet.list) byKey.set(item.deviceKey, [...(byKey.get(item.deviceKey) || []), item]);
   const candidates = [];
   const morosos = (await env.DB.prepare("SELECT node, username, profile FROM mikrotik_users").all()).results || [];
   for (const user of morosos) {
@@ -5756,6 +5783,7 @@ async function handleServiceControlRoute(request, env, url, ctx) {
     const fresh = await fetchFreshBillingSource(env).catch(() => null);
     const sheet = fresh ? serviceSheetRows(fresh.rows) : { ok: false, list: [] };
     if (!sheet.ok) return json({ ok: false, error: "No se pudo leer la planilla." }, 502);
+    const equivalencias = await applyServiceNameAliases(env, sheet.list).catch(() => []);
     let smartOlt = { configured: Boolean(smartOltBase(env)) };
     if (url.searchParams.get("refrescar") === "1" && smartOlt.configured) smartOlt = { ...smartOlt, refresh: await refreshSmartOltOnus(env, { force: true }) };
     const active = sheet.list.filter((item) => !BILLING_HARD_CUT_PATTERN.test(item.accountStatus));
@@ -5766,19 +5794,19 @@ async function handleServiceControlRoute(request, env, url, ctx) {
     const mk = active.filter((item) => item.node);
     const so = active.filter((item) => !item.node);
     const nodeReport = Object.fromEntries(MIKROTIK_NODES.map((node) => {
-      const sheetKeys = new Set(mk.filter((item) => item.node === node).map((item) => item.key));
+      const sheetKeys = new Set(mk.filter((item) => item.node === node).map((item) => item.deviceKey));
       const routerUsers = users.filter((user) => user.node === node);
       return [node, { enPlanilla: sheetKeys.size, enRouter: routerUsers.length,
-        sinUsuarioEnRouter: mk.filter((item) => item.node === node && routerUsers.length && !userKeys.has(`${node}:${item.key}`)).map((item) => item.name),
+        sinUsuarioEnRouter: mk.filter((item) => item.node === node && routerUsers.length && !userKeys.has(`${node}:${item.deviceKey}`)).map((item) => item.name),
         sinPlanilla: routerUsers.filter((user) => !sheetKeys.has(normalizeServiceName(user.username))).map((user) => user.username),
         morosos: routerUsers.filter((user) => String(user.profile).toLowerCase() === MIKROTIK_MORA_PROFILE).length }];
     }));
     return json({ ok: true, mode: serviceControlMode(env), autoReconnect: String(env.SERVICE_AUTO_RECONNECT || "").toLowerCase() === "true", mikrotik: nodeReport,
-      smartolt: { ...smartOlt, enPlanilla: so.length, onus: onus.length, deshabilitadas: onus.filter((onu) => onu.admin_status === "disabled").length,
-        sinOnu: onus.length ? so.filter((item) => !onuKeys.has(item.key)).map((item) => item.name) : [],
-        onuSinPlanilla: onus.length ? onus.filter((onu) => !active.some((item) => item.key === onu.name_key)).map((onu) => onu.name) : [],
-        cruces: onus.length ? suggestNameMatches(so.filter((item) => !onuKeys.has(item.key)).map((item) => ({ name: item.name, key: item.key })),
-          onus.filter((onu) => !active.some((item) => item.key === onu.name_key)).map((onu) => ({ name: onu.name, key: onu.name_key }))) : null },
+      smartolt: { ...smartOlt, equivalenciasAplicadas: equivalencias, enPlanilla: so.length, onus: onus.length, deshabilitadas: onus.filter((onu) => onu.admin_status === "disabled").length,
+        sinOnu: onus.length ? so.filter((item) => !onuKeys.has(item.deviceKey)).map((item) => item.name) : [],
+        onuSinPlanilla: onus.length ? onus.filter((onu) => !active.some((item) => item.deviceKey === onu.name_key)).map((onu) => onu.name) : [],
+        cruces: onus.length ? suggestNameMatches(so.filter((item) => !onuKeys.has(item.deviceKey)).map((item) => ({ name: item.name, key: item.deviceKey })),
+          onus.filter((onu) => !active.some((item) => item.deviceKey === onu.name_key)).map((onu) => ({ name: onu.name, key: onu.name_key }))) : null },
       reconectariaAuto: (await reconcileServices(env, { dryRun: true }).catch(() => ({ candidates: [] }))).candidates });
   }
   return json({ ok: false, error: "No encontrado." }, 404);

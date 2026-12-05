@@ -190,6 +190,31 @@ async function harness(extraEnv) {
     h.restore();
   }
 
+  // 7b) Equivalencias de nombre: la ONU tiene una letra distinta; solo se acepta si el nombre de la planilla está en SERVICE_NAME_ACCEPT.
+  {
+    const typo = async (extra) => {
+      const h = await harness({ SERVICE_CONTROL_MODE: "reconnect", ...extra });
+      h.smartOlt.onus[0].name = "OSCAR PRUEBA SIETTE";
+      return h;
+    };
+    const sin = await typo({});
+    const fail = await sin.call("POST", "/api/servicios/reconectar", { bearer: sin.session("admin"), body: { name: "Oscar Prueba Siete" } });
+    assert.equal(fail.status, 422, "sin equivalencia, un nombre distinto no se toca");
+    assert.deepEqual(sin.smartOlt.enabled, []);
+    sin.restore();
+    const con = await typo({ SERVICE_NAME_ACCEPT: JSON.stringify(["Oscar Prueba Siete"]) });
+    const ok = await con.call("POST", "/api/servicios/reconectar", { bearer: con.session("admin"), body: { name: "Oscar Prueba Siete" } });
+    assert.equal(ok.status, 200, ok.text);
+    assert.deepEqual(con.smartOlt.enabled, ["SN0000OSCAR"]);
+    const diag = (await con.call("GET", "/api/servicios/diagnostico?refrescar=1", { bearer: con.session("super_admin") })).json;
+    assert.equal(diag.smartolt.equivalenciasAplicadas.length, 1);
+    con.restore();
+    const otro = await typo({ SERVICE_NAME_ACCEPT: JSON.stringify(["Sofia Prueba Seis"]) });
+    const no = await otro.call("POST", "/api/servicios/reconectar", { bearer: otro.session("admin"), body: { name: "Oscar Prueba Siete" } });
+    assert.equal(no.status, 422, "aceptar a otro cliente no habilita este");
+    otro.restore();
+  }
+
   // 8) Reconexión automática: quien figura PAGADO y sigue en Moroso / ONU deshabilitada se reconecta; quien debe, no.
   {
     const h = await harness({ SERVICE_CONTROL_MODE: "reconnect", SERVICE_AUTO_RECONNECT: "true" });
