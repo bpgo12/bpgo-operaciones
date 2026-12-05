@@ -18,6 +18,7 @@ const args = new Set(process.argv.slice(2));
 mkdirSync(outDir, { recursive: true });
 let tokens = {};
 if (!args.has("--rotar") && existsSync(tokensFile)) tokens = JSON.parse(readFileSync(tokensFile, "utf8"));
+for (const node of nodes) if (args.has(`--rotar=${node}`)) delete tokens[node]; // rota solo ese nodo
 for (const node of nodes) if (!tokens[node] || tokens[node].length < 32) tokens[node] = randomBytes(24).toString("hex");
 writeFileSync(tokensFile, JSON.stringify(tokens));
 
