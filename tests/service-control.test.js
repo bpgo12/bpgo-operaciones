@@ -43,7 +43,11 @@ async function harness(extraEnv) {
       async all() { return { results: sqlite.prepare(sql).all(...args) }; },
       async run() { const info = sqlite.prepare(sql).run(...args); return { meta: { changes: Number(info.changes) }, success: true }; },
     });
-    return { bind: (...args) => wrap(args), ...wrap([]) };
+    return { bind: (...args) => ({ ...wrap(args), _sql: sql, _args: args }), ...wrap([]), _sql: sql, _args: [] };
+  },
+  async batch(statements) {
+    sqlite.exec("BEGIN");
+    try { const out = statements.map((item) => { sqlite.prepare(item._sql).run(...item._args); return { success: true }; }); sqlite.exec("COMMIT"); return out; } catch (error) { sqlite.exec("ROLLBACK"); throw error; }
   } };
   const rows = sheetRows();
   const smartOlt = { onus: [
@@ -187,6 +191,18 @@ async function harness(extraEnv) {
     assert.equal(maria.json.results[0].already, 1, "ya estaba habilitada: no se vuelve a habilitar");
     assert.deepEqual(h.smartOlt.enabled, ["SN0000OSCAR"]);
     assert.equal(h.smartOlt.refreshes, 1, "la lista de ONU se guarda; no se pide a SmartOLT en cada clic");
+    h.restore();
+  }
+
+  // 7e) La lista de ONU se guarda completa y de una vez (más de un bloque de filas) y no se repite la consulta a SmartOLT dentro de 5 minutos.
+  {
+    const h = await harness({ SERVICE_CONTROL_MODE: "reconnect" });
+    for (let i = 0; i < 47; i += 1) h.smartOlt.onus.push({ unique_external_id: `SNREL${i}`, name: `CLIENTE RELLENO ${i}`, administrative_status: "Enabled" });
+    const diag = (await h.call("GET", "/api/servicios/diagnostico?refrescar=1", { bearer: h.session("super_admin") })).json;
+    assert.equal(diag.smartolt.onus, 49);
+    assert.equal(diag.smartolt.refresh.stored, 49);
+    await h.call("GET", "/api/servicios/cortes", { bearer: h.session("admin") });
+    assert.equal(h.smartOlt.refreshes, 1, "el refresco forzado reservó el turno: /cortes no vuelve a consultar SmartOLT");
     h.restore();
   }
 

@@ -5633,24 +5633,29 @@ async function refreshSmartOltOnus(env, { force = false } = {}) {
   await ensureServiceControlTables(env);
   const last = await env.DB.prepare("SELECT value FROM service_control_state WHERE key = 'smartolt_refresh'").first();
   if (!force && last && Date.now() - Number(last.value || 0) < SMARTOLT_REFRESH_EVERY_MS) return { ok: true, cached: true };
+  // Se reserva el turno antes de llamar a SmartOLT: así dos pantallas a la vez no lo consultan dos veces (límite de 15 consultas por hora).
+  const claim = (value) => env.DB.prepare("INSERT INTO service_control_state (key, value, updated_at) VALUES ('smartolt_refresh', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at").bind(String(value)).run();
+  await claim(Date.now());
+  const restore = () => claim(last ? last.value : 0).catch(() => null);
   const result = await smartOltCall(env, "/onu/get_all_onus_details");
-  if (!result.ok) return { ok: false, error: result.error || "SmartOLT no respondió." };
+  if (!result.ok) { await restore(); return { ok: false, error: result.error || "SmartOLT no respondió." }; }
   const onus = result.payload?.onus || result.payload?.response || result.payload?.data || [];
-  if (!Array.isArray(onus) || !onus.length) return { ok: false, error: "SmartOLT respondió sin ONU (formato inesperado)." };
-  await env.DB.prepare("DELETE FROM smartolt_onus").run();
-  let stored = 0;
-  for (const onu of onus) {
-    const externalId = String(onu.unique_external_id || onu.onu_external_id || onu.sn || "").trim();
-    const name = String(onu.name || "").trim();
-    if (!externalId || !name) continue;
-    const admin = String(onu.administrative_status || onu.admin_state || "").trim().toLowerCase();
-    await env.DB.prepare("INSERT OR REPLACE INTO smartolt_onus (external_id, name, name_key, admin_status, seen_at) VALUES (?, ?, ?, ?, datetime('now'))")
-      .bind(externalId, name, normalizeServiceName(name), admin).run();
-    stored += 1;
+  if (!Array.isArray(onus) || !onus.length) { await restore(); return { ok: false, error: "SmartOLT respondió sin ONU (formato inesperado)." }; }
+  const rows = onus.map((onu) => ({
+    id: String(onu.unique_external_id || onu.onu_external_id || onu.sn || "").trim(),
+    name: String(onu.name || "").trim(),
+    admin: String(onu.administrative_status || onu.admin_state || "").trim().toLowerCase(),
+  })).filter((row) => row.id && row.name);
+  if (!rows.length) { await restore(); return { ok: false, error: "SmartOLT respondió sin ONU válidas." }; }
+  // Reemplazo atómico: o queda la lista completa nueva o la anterior (nunca una lista a medias).
+  const statements = [env.DB.prepare("DELETE FROM smartolt_onus")];
+  for (let index = 0; index < rows.length; index += 20) {
+    const chunk = rows.slice(index, index + 20);
+    statements.push(env.DB.prepare("INSERT OR REPLACE INTO smartolt_onus (external_id, name, name_key, admin_status, seen_at) VALUES " + chunk.map(() => "(?, ?, ?, ?, datetime('now'))").join(", "))
+      .bind(...chunk.flatMap((row) => [row.id, row.name, normalizeServiceName(row.name), row.admin])));
   }
-  await env.DB.prepare("INSERT INTO service_control_state (key, value, updated_at) VALUES ('smartolt_refresh', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
-    .bind(String(Date.now())).run();
-  return { ok: true, stored };
+  try { await env.DB.batch(statements); } catch (error) { await restore(); return { ok: false, error: "No se pudo guardar la lista de ONU: " + String(error?.message || error).slice(0, 120) }; }
+  return { ok: true, stored: rows.length };
 }
 
 async function enableSmartOltOnu(env, externalId) {
