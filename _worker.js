@@ -5563,7 +5563,7 @@ async function ensureServiceControlTables(env) {
 
 function mikrotikTokenOk(env, node, token) {
   let map = {};
-  try { map = JSON.parse(String(env?.MIKROTIK_QUEUE_TOKENS || "{}")) || {}; } catch { map = {}; }
+  try { map = JSON.parse(String(env?.MIKROTIK_QUEUE_TOKENS || "{}").replace(/^﻿/, "").trim()) || {}; } catch { map = {}; }
   const expected = String(map[node] || "");
   const given = String(token || "");
   if (expected.length < 16 || given.length !== expected.length) return false;
@@ -5747,7 +5747,7 @@ async function handleServiceControlRoute(request, env, url, ctx) {
       if (serviceControlMode(env) === "off") return new Response("", { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
       if (ctx?.waitUntil) ctx.waitUntil(maybeReconcileServices(env).catch(() => null));
       const rows = (await env.DB.prepare("SELECT id, action, username, target_profile FROM service_actions WHERE system = 'mikrotik' AND node = ? AND status = 'pending' ORDER BY id LIMIT 20").bind(node).all()).results || [];
-      const safe = (value) => /^[A-Za-z0-9._-]+$/.test(String(value || ""));
+      const safe = (value) => /^[A-Za-z0-9._ À-ÿ-]+$/.test(String(value || "")) && !/^\s|\s$/.test(String(value || ""));
       const lines = rows.filter((row) => safe(row.username) && safe(row.target_profile)).map((row) => `${row.id};${row.action};${row.username};${row.target_profile}`);
       return new Response(lines.join(","), { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
     }
@@ -5768,7 +5768,7 @@ async function handleServiceControlRoute(request, env, url, ctx) {
     }
     if (path === "/api/mikrotik/usuarios" && request.method === "POST") {
       const text = String((await request.text().catch(() => "")) || "").slice(0, 60000);
-      const users = text.split(",").map((item) => item.trim().split(";")).filter((parts) => /^[A-Za-z0-9._-]{2,80}$/.test(parts[0] || "")).map((parts) => ({ username: parts[0], profile: String(parts[1] || "").slice(0, 60) }));
+      const users = text.split(",").map((item) => item.trim().split(";")).filter((parts) => /^[A-Za-z0-9._ À-ÿ-]{2,80}$/.test(parts[0] || "") && !/^\s|\s$/.test(parts[0] || "")).map((parts) => ({ username: parts[0], profile: String(parts[1] || "").slice(0, 60) }));
       if (!users.length) return json({ ok: false, error: "Lista vacía." }, 400);
       await env.DB.prepare("DELETE FROM mikrotik_users WHERE node = ?").bind(node).run();
       for (const user of users) await env.DB.prepare("INSERT OR REPLACE INTO mikrotik_users (node, username, profile, seen_at) VALUES (?, ?, ?, datetime('now'))").bind(node, user.username, user.profile).run();

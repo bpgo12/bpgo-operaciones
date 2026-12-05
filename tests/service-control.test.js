@@ -190,6 +190,14 @@ async function harness(extraEnv) {
     h.restore();
   }
 
+  // 7a) Usuarios PPPoE con espacios y tildes se aceptan (así se escriben "nombre + dos apellidos"); comillas, ; y $ nunca.
+  {
+    const h = await harness({ SERVICE_CONTROL_MODE: "reconnect" });
+    const stored = await h.call("POST", "/api/mikrotik/usuarios?nodo=peleco", { token: "token-peleco-0123456789", body: "Ana Prueba Dos;50MB,María Ñuñez Prueba;Moroso,Mal\"Nombre;X,Peligro$(x);X" });
+    assert.equal(stored.json.stored, 2);
+    h.restore();
+  }
+
   // 7b) Equivalencias de nombre: la ONU tiene una letra distinta; solo se acepta si el nombre de la planilla está en SERVICE_NAME_ACCEPT.
   {
     const typo = async (extra) => {
