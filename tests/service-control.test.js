@@ -190,6 +190,20 @@ async function harness(extraEnv) {
     h.restore();
   }
 
+  // 7d) El botón solo se ofrece a quien hoy está realmente cortado (ONU deshabilitada o perfil Moroso); CORTADO en planilla no cuenta.
+  {
+    const h = await harness({ SERVICE_CONTROL_MODE: "reconnect" });
+    await h.call("POST", "/api/mikrotik/usuarios?nodo=peleco", { token: "token-peleco-0123456789", body: "juanpruebauno;Moroso,anapruebados;50MB,pedropruebacinco;Moroso" });
+    const admin = h.session("admin");
+    const first = (await h.call("GET", "/api/servicios/cortes", { bearer: admin })).json;
+    assert.deepEqual(first.cortes.map((item) => item.name).sort(), ["JUAN PRUEBA UNO", "OSCAR PRUEBA SIETE"]);
+    assert.equal((await h.call("GET", "/api/servicios/cortes")).status, 401, "sin sesión no responde");
+    await h.call("POST", "/api/servicios/reconectar", { bearer: admin, body: { name: "Oscar Prueba Siete" } });
+    const second = (await h.call("GET", "/api/servicios/cortes", { bearer: admin })).json;
+    assert.deepEqual(second.cortes.map((item) => item.name), ["JUAN PRUEBA UNO"], "tras reconectar, Oscar ya no figura cortado");
+    h.restore();
+  }
+
   // 7c) El panel puede traer un nombre viejo: sin coincidencia de nombre se usa el teléfono si identifica a un único servicio.
   {
     const h = await harness({ SERVICE_CONTROL_MODE: "reconnect" });

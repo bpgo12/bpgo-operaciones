@@ -2,14 +2,54 @@
   "use strict";
 
   // Botón "Reconectar" (2026-12-05): en Clientes suspendidos y en la búsqueda rápida de Pagos pendientes.
-  // Solo aparece si el Worker informa que el control de servicio está encendido (SERVICE_CONTROL_MODE=reconnect).
+  // Solo aparece si el Worker informa que el control de servicio está encendido y SOLO en clientes que hoy están
+  // realmente cortados (ONU deshabilitada en SmartOLT o perfil Moroso en su router).
   var enabled = false;
+  var loaded = false;
+  var cutPhones = new Set();
+  var cutKeys = new Set();
   var scanTimer = 0;
 
   function api(path, options) {
     return fetch(path, Object.assign({ credentials: "same-origin", cache: "no-store" }, options || {})).then(function (response) {
       return response.json().catch(function () { return { ok: false, error: "Respuesta inválida del servidor." }; });
     });
+  }
+
+  function phoneKey(value) {
+    var digits = String(value || "").replace(/\D/g, "");
+    return digits.length >= 9 ? digits.slice(-9) : "";
+  }
+
+  function nameKey(value) {
+    return String(value || "")
+      .replace(/^\s*BP\d+\s*-\s*SIN\d+\s*-\s*/i, "")
+      .replace(/\(.*?\)/g, " ")
+      .normalize("NFD").replace(/[̀-ͯ]/g, "")
+      .toLowerCase().replace(/[^a-z0-9]/g, "");
+  }
+
+  function isCut(data) {
+    if (!loaded) return false;
+    var phone = phoneKey(data.phone);
+    if (phone && cutPhones.has(phone)) return true;
+    var key = nameKey(data.name);
+    return Boolean(key && cutKeys.has(key));
+  }
+
+  function loadCuts() {
+    return api("/api/servicios/cortes").then(function (result) {
+      if (!result || !result.ok || !result.enabled) { if (result && result.ok && !result.enabled) enabled = false; return; }
+      cutPhones = new Set();
+      cutKeys = new Set();
+      (result.cortes || []).forEach(function (item) {
+        var phone = phoneKey(item.phone);
+        if (phone) cutPhones.add(phone);
+        if (item.key) cutKeys.add(item.key);
+      });
+      loaded = true;
+      scan();
+    }).catch(function () { /* sin conexión: se conserva la última lista */ });
   }
 
   function setNote(holder, text, kind) {
@@ -28,7 +68,7 @@
     window.setTimeout(function () {
       api("/api/servicios/accion?id=" + encodeURIComponent(id)).then(function (result) {
         var status = result && result.action ? result.action.status : "";
-        if (status === "done") setNote(holder, "Reconectado ✓", "ok");
+        if (status === "done") { setNote(holder, "Reconectado ✓", "ok"); window.setTimeout(loadCuts, 2000); }
         else if (status === "failed") setNote(holder, "El router no pudo: " + (result.action.detail || "sin detalle"), "error");
         else if (status === "expired") setNote(holder, "La orden venció sin ejecutarse.", "error");
         else { setNote(holder, "Esperando al router de " + node + "…", ""); watchAction(holder, id, node, tries + 1); }
@@ -52,6 +92,7 @@
       } else {
         var enabledCount = parts.reduce(function (sum, item) { return sum + (item.enabled || 0); }, 0);
         setNote(holder, enabledCount ? "Reconectado ✓" : "Ya estaba habilitado ✓", "ok");
+        window.setTimeout(loadCuts, 2000);
       }
     }).catch(function () {
       button.disabled = false;
@@ -68,14 +109,26 @@
     return button;
   }
 
+  // Pone o quita el botón según el cliente esté cortado. Si hay un aviso de resultado en curso, no se quita.
+  function sync(holder, getData) {
+    var existing = holder.querySelector(".svc-reconnect");
+    var note = holder.querySelector(".svc-note");
+    if (isCut(getData())) {
+      if (!existing) holder.appendChild(makeButton(holder, getData));
+    } else if (existing) {
+      existing.remove();
+      if (note && !/^(Enviando|Orden enviada|Esperando)/.test(note.textContent || "")) note.remove();
+    }
+  }
+
   function scanSuspended() {
     var heading = Array.from(document.querySelectorAll("h2")).find(function (h) { return h.textContent.trim() === "Clientes suspendidos"; });
     var panel = heading ? heading.closest("section") : null;
     if (!panel) return;
     Array.from(panel.querySelectorAll("tbody tr")).forEach(function (row) {
       var actions = row.querySelector('[data-label="Accion"] .actions');
-      if (!actions || actions.querySelector(".svc-reconnect")) return;
-      actions.appendChild(makeButton(actions, function () {
+      if (!actions) return;
+      sync(actions, function () {
         var name = row.querySelector('[data-label="Cliente"] strong');
         var phone = row.querySelector('[data-label="WhatsApp"]');
         var address = row.querySelector('[data-label="Direccion"] .table-note');
@@ -84,20 +137,20 @@
           phone: phone ? phone.textContent.trim() : "",
           sector: address ? address.textContent.replace(/^Sector:\s*/i, "").trim() : "",
         };
-      }));
+      });
     });
   }
 
   function scanQuickPay() {
     Array.from(document.querySelectorAll(".billing-quick-pay")).forEach(function (card) {
       var actions = card.querySelector(".quick-pay-actions");
-      if (!actions || actions.querySelector(".svc-reconnect")) return;
-      actions.appendChild(makeButton(actions, function () {
+      if (!actions) return;
+      sync(actions, function () {
         var name = card.querySelector("h2");
         var line = card.querySelector("p.muted");
         var phone = line ? line.textContent.split("|")[0].trim() : "";
         return { name: name ? name.textContent.trim() : "", phone: phone };
-      }));
+      });
     });
   }
 
@@ -118,7 +171,8 @@
       if (!result || !result.ok || !result.enabled) return;
       enabled = true;
       new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true });
-      scan();
+      loadCuts();
+      window.setInterval(loadCuts, 60000);
     }).catch(function () { /* sin sesión o sin conexión: el botón no aparece */ });
   }
 

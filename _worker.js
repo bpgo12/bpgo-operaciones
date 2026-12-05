@@ -5422,6 +5422,7 @@ const MIKROTIK_DEFAULT_PROFILES = {
 };
 const SERVICE_ACTION_MAX_AGE_HOURS = 24;
 const SERVICE_RECONCILE_EVERY_MS = 3 * 60 * 1000;
+let cutListCache = null; // respuesta de /api/servicios/cortes durante 30 s (evita leer la planilla en cada pantalla)
 const SMARTOLT_REFRESH_EVERY_MS = 5 * 60 * 1000;
 let serviceTablesReady = false;
 
@@ -5821,7 +5822,33 @@ async function handleServiceControlRoute(request, env, url, ctx) {
   const session = await readSession(request, env.OPERATIONS_ADMIN_SECRET);
   if (!session) return json({ ok: false, error: "Sesion no autorizada." }, 401);
   if (path === "/api/servicios/estado" && request.method === "GET") return json({ ok: true, enabled: serviceControlMode(env) !== "off", mode: serviceControlMode(env) });
+  // Clientes que hoy están realmente cortados (ONU deshabilitada en SmartOLT o perfil Moroso en su router): solo a ellos se les ofrece "Reconectar".
+  if (path === "/api/servicios/cortes" && request.method === "GET") {
+    if (serviceControlMode(env) === "off") return json({ ok: true, enabled: false, cortes: [] });
+    if (cutListCache && Date.now() - cutListCache.at < 30000) return json(cutListCache.data);
+    const fresh = await fetchFreshBillingSource(env).catch(() => null);
+    const sheet = fresh ? serviceSheetRows(fresh.rows) : { ok: false, list: [] };
+    if (!sheet.ok) return json({ ok: false, error: "No se pudo leer la planilla." }, 502);
+    await applyServiceNameAliases(env, sheet.list).catch(() => []);
+    let smartOltOk = true;
+    if (smartOltBase(env)) {
+      const refreshed = await refreshSmartOltOnus(env).catch(() => ({ ok: false }));
+      smartOltOk = Boolean(refreshed?.ok);
+    }
+    const onus = (await env.DB.prepare("SELECT name_key, admin_status FROM smartolt_onus").all()).results || [];
+    const users = (await env.DB.prepare("SELECT node, username, profile FROM mikrotik_users").all()).results || [];
+    const disabled = new Set(onus.filter((onu) => onu.admin_status === "disabled").map((onu) => onu.name_key));
+    const morosos = new Set(users.filter((user) => String(user.profile || "").toLowerCase() === MIKROTIK_MORA_PROFILE).map((user) => `${user.node}:${normalizeServiceName(user.username)}`));
+    const cortes = sheet.list
+      .filter((item) => !BILLING_HARD_CUT_PATTERN.test(item.accountStatus))
+      .filter((item) => (item.node ? morosos.has(`${item.node}:${item.deviceKey}`) : smartOltOk && disabled.has(item.deviceKey)))
+      .map((item) => ({ name: item.name, key: item.key, phone: item.phone, sector: item.sector, system: item.node ? "mikrotik" : "smartolt" }));
+    const data = { ok: true, enabled: true, cortes };
+    cutListCache = { at: Date.now(), data };
+    return json(data);
+  }
   if (path === "/api/servicios/reconectar" && request.method === "POST") {
+    cutListCache = null;
     const body = await request.json().catch(() => null);
     const found = await findServiceEntries(env, { name: body?.name, phone: body?.phone, sector: body?.sector }).catch((error) => ({ ok: false, error: String(error?.message || error).slice(0, 160) }));
     if (!found.ok) return json(found, 404);
