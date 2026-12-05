@@ -228,6 +228,7 @@ async function harness(extraEnv) {
     assert.equal(diag.mikrotik.peleco.morosos, 1);
     assert.equal(diag.smartolt.onus, 2);
     assert.equal(diag.smartolt.deshabilitadas, 1);
+    assert.ok(Array.isArray(diag.smartolt.cruces.sugeridos) && Array.isArray(diag.smartolt.cruces.planillaSinPareja));
     h.restore();
   }
 

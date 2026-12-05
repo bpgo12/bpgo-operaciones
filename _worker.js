@@ -5429,6 +5429,43 @@ function serviceControlMode(env) {
   return String(env?.SERVICE_CONTROL_MODE || "off").trim().toLowerCase() === "reconnect" ? "reconnect" : "off";
 }
 
+function nameSimilarity(a, b) {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+  let previous = Array.from({ length: b.length + 1 }, (_, index) => index);
+  for (let i = 1; i <= a.length; i += 1) {
+    const current = [i];
+    for (let j = 1; j <= b.length; j += 1) current[j] = Math.min(previous[j] + 1, current[j - 1] + 1, previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+    previous = current;
+  }
+  return 1 - previous[b.length] / Math.max(a.length, b.length);
+}
+
+// Diagnóstico: propone qué nombre de la planilla corresponde a qué nombre del equipo (solo sugerencia; nunca se aplica solo).
+function suggestNameMatches(missing, candidates) {
+  const pairs = [];
+  for (const left of missing) for (const right of candidates) {
+    let score = nameSimilarity(left.key, right.key); // las claves ya vienen normalizadas
+    if (left.key.length >= 8 && right.key.length >= 8 && (left.key.includes(right.key) || right.key.includes(left.key))) score = Math.max(score, 0.9);
+    pairs.push({ left, right, score });
+  }
+  pairs.sort((x, y) => y.score - x.score);
+  const usedLeft = new Set();
+  const usedRight = new Set();
+  const matches = [];
+  for (const pair of pairs) {
+    if (pair.score < 0.7 || usedLeft.has(pair.left.key) || usedRight.has(pair.right.key)) continue;
+    usedLeft.add(pair.left.key);
+    usedRight.add(pair.right.key);
+    matches.push({ planilla: pair.left.name, equipo: pair.right.name, parecido: Math.round(pair.score * 100) });
+  }
+  return {
+    sugeridos: matches,
+    planillaSinPareja: missing.filter((item) => !usedLeft.has(item.key)).map((item) => item.name),
+    equipoSinPareja: candidates.filter((item) => !usedRight.has(item.key)).map((item) => item.name),
+  };
+}
+
 function normalizeServiceName(value) {
   // SmartOLT a veces antepone el código del contrato: "BP000055 - SIN000079 - NOMBRE".
   return String(value || "").replace(/^\s*BP\d+\s*-\s*SIN\d+\s*-\s*/i, "").replace(/\(.*?\)/g, " ").normalize("NFD").replace(/[̀-ͯ]/g, "").toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -5739,7 +5776,9 @@ async function handleServiceControlRoute(request, env, url, ctx) {
     return json({ ok: true, mode: serviceControlMode(env), autoReconnect: String(env.SERVICE_AUTO_RECONNECT || "").toLowerCase() === "true", mikrotik: nodeReport,
       smartolt: { ...smartOlt, enPlanilla: so.length, onus: onus.length, deshabilitadas: onus.filter((onu) => onu.admin_status === "disabled").length,
         sinOnu: onus.length ? so.filter((item) => !onuKeys.has(item.key)).map((item) => item.name) : [],
-        onuSinPlanilla: onus.length ? onus.filter((onu) => !active.some((item) => item.key === onu.name_key)).map((onu) => onu.name) : [] },
+        onuSinPlanilla: onus.length ? onus.filter((onu) => !active.some((item) => item.key === onu.name_key)).map((onu) => onu.name) : [],
+        cruces: onus.length ? suggestNameMatches(so.filter((item) => !onuKeys.has(item.key)).map((item) => ({ name: item.name, key: item.key })),
+          onus.filter((onu) => !active.some((item) => item.key === onu.name_key)).map((onu) => ({ name: onu.name, key: onu.name_key }))) : null },
       reconectariaAuto: (await reconcileServices(env, { dryRun: true }).catch(() => ({ candidates: [] }))).candidates });
   }
   return json({ ok: false, error: "No encontrado." }, 404);
