@@ -54,10 +54,22 @@ async function harness(extraEnv) {
     { unique_external_id: "SN0000OSCAR", name: "BP000099 - SIN000199 - OSCAR PRUEBA SIETE", administrative_status: "Disabled" },
     { unique_external_id: "SN0000MARIA", name: "MARIA NUNEZ PRUEBA", administrative_status: "Enabled" },
   ], enabled: [], refreshes: 0 };
+  const sheet = { writes: [], fail: false };
   const realFetch = globalThis.fetch;
   globalThis.fetch = async (url, options) => {
     const u = String(url);
-    if (u.startsWith("https://script.example")) return new Response(JSON.stringify({ ok: true, rows }), { status: 200 });
+    if (u.startsWith("https://script.example")) {
+      if (options?.method === "POST") {
+        const body = JSON.parse(options.body);
+        sheet.writes.push(body);
+        if (sheet.fail) return new Response(JSON.stringify({ ok: false, error: "rechazado por la planilla" }), { status: 200 });
+        const row = rows.slice(1).find((item) => String(item[5]).slice(-8) === String(body.phone).slice(-8));
+        if (!row) return new Response(JSON.stringify({ ok: false, error: "la planilla no encontro la fila de este telefono" }), { status: 200 });
+        row[9] = body.status;
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true, rows }), { status: 200 });
+    }
     if (u === "https://demo.smartolt.com/api/onu/get_all_onus_details") {
       smartOlt.refreshes += 1;
       if (smartOlt.fail429) return new Response("{}", { status: 429 });
@@ -93,7 +105,7 @@ async function harness(extraEnv) {
     try { json = JSON.parse(text); } catch { /* texto plano */ }
     return { status: response.status, text, json };
   };
-  return { rows, sqlite, smartOlt, call, session, restore: () => { globalThis.fetch = realFetch; } };
+  return { rows, sqlite, smartOlt, sheet, call, session, restore: () => { globalThis.fetch = realFetch; } };
 }
 
 (async () => {
@@ -455,6 +467,15 @@ async function harness(extraEnv) {
       assert.equal(byName["MARIA ÑUÑEZ PRUEBA (CASA)"].status, "skipped");
       assert.match(byName["MARIA ÑUÑEZ PRUEBA (CASA)"].detail, /ya pagó/);
       assert.deepEqual(s.h.smartOlt.disabled, ["SN0000LAURA"], "solo se deshabilita la ONU de quien sigue debiendo");
+      // Quien se corta queda SUSPENDIDO en la planilla (y solo ellos); se comprobó con una lectura posterior.
+      assert.deepEqual(s.h.sheet.writes.map((write) => `${write.customerName}|${write.status}|${write.phone}`).sort(),
+        ["JUAN PRUEBA UNO|SUSPENDIDO|56911110001", "LAURA PRUEBA NUEVE|SUSPENDIDO|56999990009"]);
+      assert.equal(s.h.sheet.writes[0].action, "updatePaymentStatus");
+      assert.equal(s.h.sheet.writes[0].billingMonth, currentMonth);
+      assert.equal(s.h.rows.find((row) => row[1] === "LAURA PRUEBA NUEVE")[9], "SUSPENDIDO");
+      assert.match(byName["LAURA PRUEBA NUEVE"].detail, /planilla: SUSPENDIDO/);
+      assert.equal((await s.h.call("GET", "/api/servicios/probar-planilla", { bearer: admin })).status, 403);
+      assert.equal((await s.h.call("GET", "/api/servicios/probar-planilla", { bearer: root })).json.respuestaDeLaPlanilla.ok, false, "teléfono inexistente: la planilla no toca a nadie");
       const cutAction = s.h.sqlite.prepare("SELECT id, action, username, target_profile, node FROM service_actions WHERE system = 'mikrotik'").all();
       assert.equal(cutAction.length, 1);
       assert.equal(cutAction[0].action, "cut");
@@ -486,6 +507,18 @@ async function harness(extraEnv) {
       await night.h.call("GET", "/api/mikrotik/cola?nodo=peleco", { token: tokenPeleco });
       assert.equal(night.h.sqlite.prepare("SELECT COUNT(*) AS n FROM service_actions").get().n, 0, "de noche no se corta");
       night.h.restore();
+
+      // g) Si la planilla no acepta escribir SUSPENDIDO, el corte igual se hace y queda el aviso de marcarlos a mano.
+      const rejected = await scenario({});
+      await rejected.tick(0);
+      rejected.h.sheet.fail = true;
+      await rejected.tick(25);
+      const failedView = (await rejected.h.call("GET", "/api/servicios/corte", { bearer: rejected.h.session("admin") })).json;
+      assert.equal(failedView.plan.status, "done");
+      assert.equal(failedView.plan.counts.done, 3);
+      assert.ok(failedView.plan.items.every((item) => /planilla: ERROR \(rechazado por la planilla\)/.test(item.detail)));
+      assert.equal(rejected.h.sqlite.prepare("SELECT COUNT(*) AS n FROM service_actions WHERE action = 'cut'").get().n, 3, "cortó igual");
+      rejected.h.restore();
 
       // f) Con el modo "reconnect" no se planea ningún corte.
       const off = await scenario({ SERVICE_CONTROL_MODE: "reconnect" });

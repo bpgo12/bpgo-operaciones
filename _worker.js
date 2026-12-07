@@ -5876,12 +5876,12 @@ async function computeServiceCutCandidates(env, now = new Date()) {
       if (!user) { skip(entry.name, `sin usuario en el router de ${entry.node}`, entry.key); continue; }
       if (String(user.profile || "").toLowerCase() === MIKROTIK_MORA_PROFILE) { skip(entry.name, "ya estaba cortado", entry.key); continue; }
       if (!String(user.profile || "").trim()) { skip(entry.name, "el router no informó su perfil", entry.key); continue; }
-      cut.push({ key: entry.key, name: entry.name, phone: entry.phone, sector: entry.sector, system: "mikrotik", node: entry.node, username: user.username, deviceKey: entry.deviceKey });
+      cut.push({ key: entry.key, name: entry.name, phone: row.phone, sector: entry.sector, system: "mikrotik", node: entry.node, username: user.username, deviceKey: entry.deviceKey });
     } else {
       const mine = onus.filter((onu) => onu.name_key === entry.deviceKey);
       if (!mine.length) { skip(entry.name, "sin ONU en SmartOLT", entry.key); continue; }
       if (mine.every((onu) => onu.admin_status === "disabled")) { skip(entry.name, "ya estaba cortado", entry.key); continue; }
-      cut.push({ key: entry.key, name: entry.name, phone: entry.phone, sector: entry.sector, system: "smartolt", node: null, username: null, deviceKey: entry.deviceKey });
+      cut.push({ key: entry.key, name: entry.name, phone: row.phone, sector: entry.sector, system: "smartolt", node: null, username: null, deviceKey: entry.deviceKey });
     }
   }
   return { ok: true, cut, skipped };
@@ -5972,14 +5972,52 @@ async function cutServiceItem(env, plan, item) {
   return disabled ? { status: "done", detail: "ONU deshabilitada" } : { status: "skipped", detail: "ya estaba cortado" };
 }
 
+// Quien se corta queda como SUSPENDIDO en la planilla (mes vigente): así el panel lo lista en Suspendidos y la planilla refleja la realidad.
+// Usa la acción que ya usa la página de pagos (updatePaymentStatus) y comprueba con una lectura que el mes quedó SUSPENDIDO.
+// Devuelve un mapa clave -> motivo del fallo (vacío si todo quedó bien).
+async function markServiceCutSuspendedInSheet(env, items, now = new Date()) {
+  const errors = new Map();
+  if (!items.length) return errors;
+  const target = sheetsScriptUrl(env);
+  if (!target) { for (const item of items) errors.set(item.key, "no hay acceso a la planilla"); return errors; }
+  const month = BILLING_MONTHS_ES[chileDateParts(now).month - 1];
+  for (const item of items) {
+    let written = null;
+    for (let attempt = 0; attempt < 2 && !written?.ok; attempt += 1) {
+      written = await sheetsScriptJson(target, { method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ action: "updatePaymentStatus", phone: item.phone, customerName: item.name, billingMonth: month, status: "SUSPENDIDO" }) });
+    }
+    if (!written?.ok) errors.set(item.key, String(written?.error || "la planilla no aceptó el cambio").slice(0, 100));
+  }
+  const fresh = await fetchFreshBillingSource(env).catch(() => null);
+  const sheet = fresh ? serviceSheetRows(fresh.rows, now) : null;
+  if (sheet?.ok) {
+    for (const item of items) {
+      if (errors.has(item.key)) continue;
+      const entry = sheet.list.find((candidate) => candidate.key === item.key && candidate.phone === normalizeComparablePhone(item.phone));
+      if (!entry || !/SUSPEND/.test(entry.monthStatus)) errors.set(item.key, "escribí en la planilla pero el mes no quedó SUSPENDIDO");
+    }
+  }
+  return errors;
+}
+
 async function processServiceCutBatch(env, plan) {
   const current = await env.DB.prepare("SELECT status FROM service_cut_plans WHERE id = ?").bind(plan.id).first();
   if (!current || current.status !== "running") return;
   const items = (await env.DB.prepare("SELECT * FROM service_cut_items WHERE plan_id = ? AND status = 'pending' ORDER BY rowid LIMIT ?").bind(plan.id, SERVICE_CUT_BATCH).all()).results || [];
+  const cutNow = [];
   for (const item of items) {
     const result = await cutServiceItem(env, plan, item).catch((error) => ({ status: "failed", detail: String(error?.message || error).slice(0, 120) }));
     await env.DB.prepare("UPDATE service_cut_items SET status = ?, detail = ?, previous_profile = ?, done_at = datetime('now') WHERE plan_id = ? AND key = ?")
       .bind(result.status, result.detail || null, result.previousProfile || null, plan.id, item.key).run();
+    if (result.status === "done") cutNow.push({ key: item.key, name: item.name, phone: item.phone, detail: result.detail });
+  }
+  if (cutNow.length) {
+    const errors = await markServiceCutSuspendedInSheet(env, cutNow).catch((error) => new Map(cutNow.map((item) => [item.key, String(error?.message || error).slice(0, 100)])));
+    for (const item of cutNow) {
+      const detail = `${item.detail} | planilla: ${errors.has(item.key) ? `ERROR (${errors.get(item.key)})` : "SUSPENDIDO"}`;
+      await env.DB.prepare("UPDATE service_cut_items SET detail = ? WHERE plan_id = ? AND key = ?").bind(detail, plan.id, item.key).run();
+    }
   }
   const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM service_cut_items WHERE plan_id = ? AND status = 'pending'").bind(plan.id).first();
   if (Number(left?.n || 0) > 0) return;
@@ -5987,7 +6025,8 @@ async function processServiceCutBatch(env, plan) {
   if (!finished?.meta?.changes) return;
   const counts = (await env.DB.prepare("SELECT status, COUNT(*) AS n FROM service_cut_items WHERE plan_id = ? GROUP BY status").bind(plan.id).all()).results || [];
   const count = (status) => Number(counts.find((row) => row.status === status)?.n || 0);
-  await notifyServiceCut(env, "Corte terminado", `Corte del día 23 terminado: ${count("done")} cortados, ${count("skipped")} salvados (pagaron o ya estaban cortados) y ${count("failed")} con error. Detalle en Operaciones.`, `${plan.month}:done`);
+  const unmarked = Number((await env.DB.prepare("SELECT COUNT(*) AS n FROM service_cut_items WHERE plan_id = ? AND detail LIKE '%planilla: ERROR%'").bind(plan.id).first())?.n || 0);
+  await notifyServiceCut(env, "Corte terminado", `Corte del día 23 terminado: ${count("done")} cortados, ${count("skipped")} salvados (pagaron o ya estaban cortados) y ${count("failed")} con error.${unmarked ? ` ATENCIÓN: ${unmarked} no quedaron marcados SUSPENDIDO en la planilla; márcalos a mano (la lista dice cuáles).` : " Todos quedaron marcados SUSPENDIDO en la planilla."} Detalle en Operaciones.`, `${plan.month}:done`);
 }
 
 // Un paso del corte: crea el plan, lo ejecuta cuando llega la hora (solo de día) o continúa un corte a medias. Se llama desde el latido de los routers.
@@ -6121,6 +6160,16 @@ async function handleServiceControlRoute(request, env, url, ctx) {
       return json({ ok: preview.ok, error: preview.error, cortaria: (preview.cut || []).map((item) => ({ name: item.name, sector: item.sector, system: item.system })), salvaria: preview.skipped || [] });
     }
     return json({ ok: true, enabled: true, plan: await serviceCutPlanView(env, billingMonthKey()) });
+  }
+  // Prueba inofensiva (superadministrador): pregunta al Apps Script si acepta el estado SUSPENDIDO usando un teléfono que no existe. No toca ningún cliente.
+  if (path === "/api/servicios/probar-planilla" && request.method === "GET") {
+    if (session.role !== "super_admin") return json({ ok: false, error: "Solo un superadministrador." }, 403);
+    const target = sheetsScriptUrl(env);
+    if (!target) return json({ ok: false, error: "No hay acceso a la planilla." }, 503);
+    const month = BILLING_MONTHS_ES[chileDateParts().month - 1];
+    const answer = await sheetsScriptJson(target, { method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action: "updatePaymentStatus", phone: "56900000000", customerName: "PRUEBA SIN CLIENTE", billingMonth: month, status: "SUSPENDIDO" }) });
+    return json({ ok: true, respuestaDeLaPlanilla: answer });
   }
   if (path === "/api/servicios/corte/detener" && request.method === "POST") {
     if (serviceControlMode(env) !== "cut") return json({ ok: false, error: "El corte masivo está apagado." }, 409);
