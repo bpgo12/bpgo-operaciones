@@ -309,7 +309,7 @@ async function harness(extraEnv) {
 
   // 8) Reconexión automática: quien figura PAGADO y sigue en Moroso / ONU deshabilitada se reconecta; quien debe, no.
   {
-    const h = await harness({ SERVICE_CONTROL_MODE: "reconnect", SERVICE_AUTO_RECONNECT: "true" });
+    const h = await harness({ SERVICE_CONTROL_MODE: "reconnect", SERVICE_AUTO_RECONNECT: "true\r\n" }); // el secreto puede llegar con salto de línea
     await h.call("POST", "/api/mikrotik/usuarios?nodo=peleco", { token: "token-peleco-0123456789", body: "juanpruebauno;Moroso,anapruebados;Moroso,sofiapruebaseis;Moroso" });
     // El latido del router dispara la revisión: Ana (PAGADO) vuelve; Juan (SUSPENDIDO) y Sofia (sin pago) no; Oscar (PAGADO, ONU deshabilitada) se habilita.
     const queue = await h.call("GET", "/api/mikrotik/cola?nodo=peleco", { token: "token-peleco-0123456789" });

@@ -5430,6 +5430,10 @@ function serviceControlMode(env) {
   return String(env?.SERVICE_CONTROL_MODE || "off").trim().toLowerCase() === "reconnect" ? "reconnect" : "off";
 }
 
+function serviceAutoReconnect(env) {
+  return String(env?.SERVICE_AUTO_RECONNECT || "").replace(/^﻿/, "").trim().toLowerCase() === "true";
+}
+
 function nameSimilarity(a, b) {
   if (!a || !b) return 0;
   if (a === b) return 1;
@@ -5768,7 +5772,7 @@ async function reconcileServices(env, { dryRun = false } = {}) {
 
 // Los routers consultan la cola cada minuto: es el latido que dispara la reconexión automática (como máximo cada 3 minutos).
 async function maybeReconcileServices(env) {
-  if (serviceControlMode(env) === "off" || String(env.SERVICE_AUTO_RECONNECT || "").toLowerCase() !== "true") return null;
+  if (serviceControlMode(env) === "off" || !serviceAutoReconnect(env)) return null;
   await ensureServiceControlTables(env);
   const last = await env.DB.prepare("SELECT value FROM service_control_state WHERE key = 'reconcile'").first();
   if (last && Date.now() - Number(last.value || 0) < SERVICE_RECONCILE_EVERY_MS) return null;
@@ -5893,7 +5897,7 @@ async function handleServiceControlRoute(request, env, url, ctx) {
           mk.filter((item) => item.node === node && !userKeys.has(`${node}:${item.deviceKey}`)).map((item) => ({ name: item.name, key: item.deviceKey })),
           routerUsers.filter((user) => !sheetKeys.has(normalizeServiceName(user.username))).map((user) => ({ name: user.username, key: normalizeServiceName(user.username) }))) : null }];
     }));
-    return json({ ok: true, mode: serviceControlMode(env), autoReconnect: String(env.SERVICE_AUTO_RECONNECT || "").toLowerCase() === "true", mikrotik: nodeReport,
+    return json({ ok: true, mode: serviceControlMode(env), autoReconnect: serviceAutoReconnect(env), mikrotik: nodeReport,
       smartolt: { ...smartOlt, equivalenciasConfiguradas: (() => { const parsed = parseServiceNameAccept(env); return { nombres: parsed.wanted.size, aviso: parsed.error }; })(), equivalenciasAplicadas: equivalencias, enPlanilla: so.length, onus: onus.length, deshabilitadas: onus.filter((onu) => onu.admin_status === "disabled").length,
         sinOnu: onus.length ? so.filter((item) => !onuKeys.has(item.deviceKey)).map((item) => item.name) : [],
         onuSinPlanilla: onus.length ? onus.filter((onu) => !active.some((item) => item.deviceKey === onu.name_key)).map((onu) => onu.name) : [],
