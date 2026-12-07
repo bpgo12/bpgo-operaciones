@@ -166,6 +166,85 @@
     scanTimer = window.setTimeout(scan, 400);
   }
 
+  // ---- Corte masivo: barra con el freno (Detener / Reanudar). Solo existe si el servidor está en modo "cut" y hay un corte del mes. ----
+  var cutBar = null;
+  var cutListOpen = false;
+
+  function el(tag, className, text) {
+    var node = document.createElement(tag);
+    if (className) node.className = className;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  }
+
+  function cutAction(path, button) {
+    button.disabled = true;
+    api(path, { method: "POST" }).then(function (result) {
+      button.disabled = false;
+      if (!result || !result.ok) { window.alert((result && result.error) || "No se pudo completar la acción."); return; }
+      renderCutBar(result.plan);
+    }).catch(function () { button.disabled = false; window.alert("No se pudo comunicar con el servidor."); });
+  }
+
+  function renderCutBar(plan) {
+    var visible = plan && ["announced", "running", "stopped", "blocked"].indexOf(plan.status) >= 0;
+    if (plan && plan.status === "done" && plan.executedAt && Date.now() - Date.parse(plan.executedAt.replace(" ", "T") + "Z") < 6 * 3600 * 1000) visible = true;
+    if (!visible) { if (cutBar) { cutBar.remove(); cutBar = null; } return; }
+    if (!cutBar) { cutBar = el("div", "svc-cut-bar"); document.body.appendChild(cutBar); }
+    cutBar.textContent = "";
+    cutBar.dataset.kind = plan.status;
+    var counts = plan.counts || {};
+    var title;
+    if (plan.status === "announced") title = "Corte programado a las " + plan.cutAtLabel + ": " + plan.total + " clientes sin pagar";
+    else if (plan.status === "running") title = "Cortando… " + (counts.done || 0) + " de " + plan.total;
+    else if (plan.status === "stopped") title = "Corte DETENIDO" + (plan.stoppedBy ? " por " + plan.stoppedBy : "") + ": no se cortó a nadie más";
+    else if (plan.status === "blocked") title = "Corte NO ejecutado por seguridad: la lista (" + plan.total + ") supera el máximo permitido";
+    else title = "Corte terminado: " + (counts.done || 0) + " cortados, " + (counts.skipped || 0) + " salvados, " + (counts.failed || 0) + " con error";
+    cutBar.appendChild(el("strong", "", title));
+    if (plan.status === "announced") cutBar.appendChild(el("div", "", "Si algo está mal, pulsa Detener antes de esa hora. Si no pulsas nada, se corta."));
+    var actions = el("div", "svc-cut-actions");
+    if (plan.status === "announced" || plan.status === "running") {
+      var stop = el("button", "svc-cut-stop", "Detener corte");
+      stop.type = "button";
+      stop.addEventListener("click", function () { cutAction("/api/servicios/corte/detener", stop); });
+      actions.appendChild(stop);
+    }
+    if (plan.status === "stopped") {
+      var resume = el("button", "svc-cut-more", "Reanudar corte");
+      resume.type = "button";
+      resume.addEventListener("click", function () { if (window.confirm("¿Reanudar el corte? Se volverá a avisar y se cortará 20 minutos después.")) cutAction("/api/servicios/corte/reanudar", resume); });
+      actions.appendChild(resume);
+    }
+    var more = el("button", "svc-cut-more", cutListOpen ? "Ocultar lista" : "Ver lista");
+    more.type = "button";
+    more.addEventListener("click", function () { cutListOpen = !cutListOpen; renderCutBar(plan); });
+    actions.appendChild(more);
+    cutBar.appendChild(actions);
+    if (cutListOpen) {
+      var list = el("ul", "svc-cut-list");
+      (plan.items || []).forEach(function (item) {
+        var label = item.name + " (" + (item.sector || (item.system === "mikrotik" ? "MikroTik" : "SmartOLT")) + ")";
+        if (item.status === "skipped" || item.status === "failed") label += " — " + (item.status === "failed" ? "ERROR: " : "salvado: ") + (item.detail || "");
+        else if (item.status === "done") label += " — cortado";
+        list.appendChild(el("li", "", label));
+      });
+      cutBar.appendChild(list);
+      if ((plan.skipped || []).length) {
+        cutBar.appendChild(el("div", "", "No se cortan (" + plan.skipped.length + "):"));
+        var skipped = el("ul", "svc-cut-list");
+        plan.skipped.forEach(function (item) { skipped.appendChild(el("li", "", item.name + " — " + item.reason)); });
+        cutBar.appendChild(skipped);
+      }
+    }
+  }
+
+  function loadCutPlan() {
+    api("/api/servicios/corte").then(function (result) {
+      if (!result || !result.ok || !result.enabled) { renderCutBar(null); return; }
+      renderCutBar(result.plan);
+    }).catch(function () { /* sin conexión: se conserva la barra */ });
+  }
+
   function start() {
     api("/api/servicios/estado").then(function (result) {
       if (!result || !result.ok || !result.enabled) return;
@@ -173,6 +252,7 @@
       new MutationObserver(schedule).observe(document.body, { childList: true, subtree: true });
       loadCuts();
       window.setInterval(loadCuts, 60000);
+      if (result.mode === "cut") { loadCutPlan(); window.setInterval(loadCutPlan, 60000); }
     }).catch(function () { /* sin sesión o sin conexión: el botón no aparece */ });
   }
 

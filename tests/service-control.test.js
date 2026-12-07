@@ -64,6 +64,11 @@ async function harness(extraEnv) {
       assert.equal(options.headers["X-Token"], "clave-smartolt-de-prueba");
       return new Response(JSON.stringify({ status: true, onus: smartOlt.onus }), { status: 200 });
     }
+    if (u.startsWith("https://demo.smartolt.com/api/onu/disable/")) {
+      assert.equal(options.method, "POST");
+      (smartOlt.disabled = smartOlt.disabled || []).push(decodeURIComponent(u.split("/").pop()));
+      return new Response(JSON.stringify({ status: true, response: "ok" }), { status: 200 });
+    }
     if (u.startsWith("https://demo.smartolt.com/api/onu/enable/")) {
       const id = decodeURIComponent(u.split("/").pop());
       assert.equal(options.method, "POST");
@@ -76,7 +81,7 @@ async function harness(extraEnv) {
     SMARTOLT_SUBDOMAIN: "demo", SMARTOLT_API_TOKEN: "clave-smartolt-de-prueba", WHATSAPP_ACCESS_TOKEN: "x", WHATSAPP_PHONE_NUMBER_ID: "1", WHATSAPP_WABA_ID: "1", ...extraEnv };
   const ctx = { tasks: [], waitUntil(p) { this.tasks.push(p); } };
   const b64 = (value) => Buffer.from(value).toString("base64").replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
-  const session = (role) => { const body = b64(JSON.stringify({ role, username: "prueba", exp: Date.now() + 600000 })); return `${body}.${b64(crypto.createHmac("sha256", SECRET).update(body).digest())}`; };
+  const session = (role) => { const body = b64(JSON.stringify({ role, username: "prueba", exp: 4102444800000 })); return `${body}.${b64(crypto.createHmac("sha256", SECRET).update(body).digest())}`; };
   const call = async (method, pathname, { body, token, bearer } = {}) => {
     const headers = {};
     if (token) headers["x-token"] = token;
@@ -356,6 +361,141 @@ async function harness(extraEnv) {
     assert.equal(result.status, 422);
     assert.match(result.json.error, /SmartOLT no está configurado/);
     h.restore();
+  }
+
+  // 11) Corte masivo: anuncio previo, freno (Detener / Reanudar), exclusiones, salvados y reconexión al perfil anterior.
+  {
+    const RealDate = Date;
+    const clock = { t: 0 };
+    const setClock = () => { globalThis.Date = class extends RealDate { constructor(...args) { if (args.length) super(...args); else super(clock.t); } static now() { return clock.t; } }; };
+    const t0 = Date.UTC(Number(chile.year), Number(chile.month) - 1, 23, 17, 0, 0); // día 23, 13:00 o 14:00 en Chile
+    const MIN = 60000;
+    const utc = (ms) => new RealDate(ms).toISOString().slice(0, 19).replace("T", " ");
+    const tokenPeleco = "token-peleco-0123456789";
+    async function scenario(extraEnv) {
+      const h = await harness({ SERVICE_CONTROL_MODE: "cut", SERVICE_CUT_EXCLUDE: JSON.stringify(["Sofia Prueba Seis"]), ...extraEnv });
+      const month = `${chile.year}-${chile.month}`;
+      h.sqlite.exec(`CREATE TABLE IF NOT EXISTS billing_automation_sends (id INTEGER PRIMARY KEY AUTOINCREMENT, billing_month TEXT NOT NULL, stage TEXT NOT NULL, phone TEXT NOT NULL,
+        customer_id TEXT, customer_name TEXT, amount INTEGER, template_name TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', message_id TEXT, error_code TEXT, error_message TEXT,
+        is_test INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_billing_automation_unique ON billing_automation_sends(billing_month, stage, phone) WHERE is_test=0;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_billing_automation_message ON billing_automation_sends(message_id) WHERE message_id IS NOT NULL;
+        CREATE TABLE IF NOT EXISTS billing_suspension_queue (id INTEGER PRIMARY KEY AUTOINCREMENT, billing_month TEXT NOT NULL, phone TEXT NOT NULL, customer_id TEXT, customer_name TEXT,
+          sector TEXT, plan TEXT, amount INTEGER, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT NOT NULL DEFAULT (datetime('now')), updated_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(billing_month, phone));
+        CREATE TABLE IF NOT EXISTS billing_automation_runs (id INTEGER PRIMARY KEY AUTOINCREMENT, billing_month TEXT NOT NULL, stage TEXT, status TEXT NOT NULL, eligible_count INTEGER NOT NULL DEFAULT 0,
+          excluded_count INTEGER NOT NULL DEFAULT 0, sent_count INTEGER NOT NULL DEFAULT 0, failed_count INTEGER NOT NULL DEFAULT 0, details TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+        CREATE TABLE IF NOT EXISTS receipt_payment_log (id INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT, phone TEXT, reported TEXT, tx TEXT, amount INTEGER, decision TEXT, mode TEXT,
+          registered INTEGER NOT NULL DEFAULT 0, reasons TEXT, sheet_row INTEGER, created_at TEXT NOT NULL DEFAULT (datetime('now')));`);
+      const cell = (name) => h.rows.find((row) => row[1] === name);
+      for (const name of ["JUAN PRUEBA UNO", "MARIA ÑUÑEZ PRUEBA (CASA)", "OSCAR PRUEBA SIETE"]) cell(name)[9] = "";
+      h.rows.push(["8", "RAUL PRUEBA OCHO", "88.888.888-8", "A", "PELECO", "988880008", "BASICO 30MB", "$18.000", "10/01/2025", "", "ACTIVO"]);
+      h.rows.push(["9", "LAURA PRUEBA NUEVE", "99.999.999-9", "A", "CAYUCUPIL", "999990009", "BASICO 100MB", "$18.000", "10/01/2025", "", "ACTIVO"]);
+      h.smartOlt.onus.push({ unique_external_id: "SN0000LAURA", name: "LAURA PRUEBA NUEVE", administrative_status: "Enabled" });
+      await h.call("POST", "/api/mikrotik/usuarios?nodo=peleco", { token: tokenPeleco, body: "juanpruebauno;45MB,sofiapruebaseis;30MB,raulpruebaocho;30MB,anapruebados;50MB,pedropruebacinco;30MB" });
+      // Avisados el día 23 (mensaje aceptado hace 45 minutos). Nadia: su mensaje falló, así que no se le corta.
+      const queued = [["JUAN PRUEBA UNO", "911110001"], ["ANA PRUEBA DOS", "922220002"], ["MARIA ÑUÑEZ PRUEBA (CASA)", "944440004"], ["PEDRO PRUEBA CINCO", "955550005"], ["SOFIA PRUEBA SEIS", "966660006"],
+        ["OSCAR PRUEBA SIETE", "977770007"], ["RAUL PRUEBA OCHO", "988880008"], ["LAURA PRUEBA NUEVE", "999990009"], ["NADIA PRUEBA DIEZ", "900000010"]];
+      for (const [name, phone] of queued) {
+        h.sqlite.prepare("INSERT INTO billing_suspension_queue (billing_month, phone, customer_name, status) VALUES (?, ?, ?, 'pending')").run(month, `56${phone}`, name);
+        h.sqlite.prepare("INSERT INTO billing_automation_sends (billing_month, stage, phone, template_name, status, created_at) VALUES (?, 'day23', ?, 'x', ?, ?)")
+          .run(month, `56${phone}`, name.startsWith("NADIA") ? "failed" : "delivered", utc(t0 - 45 * MIN));
+      }
+      h.sqlite.prepare("INSERT INTO billing_automation_runs (billing_month, stage, status, sent_count) VALUES (?, 'day23', 'completed', 8)").run(month);
+      h.sqlite.prepare("INSERT INTO receipt_payment_log (phone, decision, registered, created_at) VALUES ('56988880008', 'review', 0, datetime('now'))").run();
+      const tick = async (minutes) => { clock.t = t0 + minutes * MIN; return h.call("GET", "/api/mikrotik/cola?nodo=peleco", { token: tokenPeleco }); };
+      return { h, tick, month };
+    }
+    setClock();
+    try {
+      // a) Anuncio: solo se anuncia (no se corta nada); quedan listados los salvados con su motivo.
+      const s = await scenario({});
+      const admin = s.h.session("admin");
+      const root = s.h.session("super_admin");
+      await s.tick(0);
+      const first = await s.h.call("GET", "/api/servicios/corte", { bearer: admin });
+      let view = first.json;
+      assert.equal(view?.enabled, true, first.text);
+      assert.equal(view.plan.status, "announced");
+      assert.deepEqual(view.plan.items.map((item) => item.name).sort(), ["JUAN PRUEBA UNO", "LAURA PRUEBA NUEVE", "MARIA ÑUÑEZ PRUEBA (CASA)"]);
+      const reasons = Object.fromEntries(view.plan.skipped.map((item) => [item.name, item.reason]));
+      assert.match(reasons["ANA PRUEBA DOS"], /ya pagó/);
+      assert.match(reasons["SOFIA PRUEBA SEIS"], /excluidos/);
+      assert.match(reasons["RAUL PRUEBA OCHO"], /comprobante/);
+      assert.match(reasons["OSCAR PRUEBA SIETE"], /ya estaba cortado/);
+      assert.match(reasons["PEDRO PRUEBA CINCO"], /CORTADO/);
+      assert.equal(reasons["NADIA PRUEBA DIEZ"], undefined, "sin mensaje aceptado no se le corta ni se lista");
+      assert.equal(s.h.sqlite.prepare("SELECT COUNT(*) AS n FROM service_actions").get().n, 0, "anunciar no corta");
+      assert.equal((s.h.smartOlt.disabled || []).length, 0);
+      // La vista previa (solo superadministrador) coincide con el plan.
+      assert.equal((await s.h.call("GET", "/api/servicios/corte?vista=1", { bearer: admin })).status, 403);
+      assert.equal((await s.h.call("GET", "/api/servicios/corte?vista=1", { bearer: root })).json.cortaria.length, 3);
+
+      // b) Antes de la hora no se corta; el freno detiene; detenido, aunque llegue la hora, no se corta.
+      await s.tick(10);
+      assert.equal(s.h.sqlite.prepare("SELECT COUNT(*) AS n FROM service_actions").get().n, 0);
+      const stop = await s.h.call("POST", "/api/servicios/corte/detener", { bearer: admin });
+      assert.equal(stop.json.plan.status, "stopped");
+      assert.equal(stop.json.plan.counts.stopped, 3);
+      await s.tick(30);
+      assert.equal(s.h.sqlite.prepare("SELECT COUNT(*) AS n FROM service_actions").get().n, 0, "detenido: no corta");
+      assert.equal((await s.h.call("POST", "/api/servicios/corte/detener", { bearer: admin })).status, 409);
+
+      // c) Reanudar da otros 20 minutos; María paga mientras tanto y se salva; los demás se cortan.
+      const resumed = await s.h.call("POST", "/api/servicios/corte/reanudar", { bearer: admin });
+      assert.equal(resumed.json.plan.status, "announced");
+      s.h.rows.find((row) => row[1].startsWith("MARIA"))[9] = "PAGADO";
+      await s.tick(35);
+      assert.equal(s.h.sqlite.prepare("SELECT COUNT(*) AS n FROM service_actions").get().n, 0, "tras reanudar espera la nueva hora");
+      await s.tick(60);
+      view = (await s.h.call("GET", "/api/servicios/corte", { bearer: admin })).json;
+      assert.equal(view.plan.status, "done");
+      const byName = Object.fromEntries(view.plan.items.map((item) => [item.name, item]));
+      assert.equal(byName["JUAN PRUEBA UNO"].status, "done");
+      assert.equal(byName["LAURA PRUEBA NUEVE"].status, "done");
+      assert.equal(byName["MARIA ÑUÑEZ PRUEBA (CASA)"].status, "skipped");
+      assert.match(byName["MARIA ÑUÑEZ PRUEBA (CASA)"].detail, /ya pagó/);
+      assert.deepEqual(s.h.smartOlt.disabled, ["SN0000LAURA"], "solo se deshabilita la ONU de quien sigue debiendo");
+      const cutAction = s.h.sqlite.prepare("SELECT id, action, username, target_profile, node FROM service_actions WHERE system = 'mikrotik'").all();
+      assert.equal(cutAction.length, 1);
+      assert.equal(cutAction[0].action, "cut");
+      assert.equal(cutAction[0].target_profile, "Moroso");
+      // El router recibe la orden con el nombre de acción que ya entiende y la confirma.
+      assert.equal((await s.tick(61)).text, `${cutAction[0].id};reconnect;juanpruebauno;Moroso`);
+      assert.equal((await s.h.call("POST", `/api/mikrotik/confirmar?nodo=peleco&id=${cutAction[0].id}&ok=1`, { token: tokenPeleco })).status, 200);
+      assert.equal(s.h.sqlite.prepare("SELECT profile FROM mikrotik_users WHERE username = 'juanpruebauno'").get().profile, "Moroso");
+      // Reconectar lo devuelve al perfil que tenía antes del corte (45MB), no al del plan de la planilla (30MB).
+      const back = await s.h.call("POST", "/api/servicios/reconectar", { bearer: admin, body: { name: "Juan Prueba Uno", phone: "911110001" } });
+      assert.equal(back.json.results[0].profile, "45MB");
+      // Un plan terminado no se repite el mismo mes.
+      await s.tick(120);
+      assert.equal(s.h.sqlite.prepare("SELECT COUNT(*) AS n FROM service_actions WHERE action = 'cut'").get().n, 2);
+      s.h.restore();
+
+      // d) Seguridad: una lista demasiado grande no se ejecuta sola.
+      const big = await scenario({ SERVICE_CUT_MAX: "1" });
+      await big.tick(0);
+      assert.equal((await big.h.call("GET", "/api/servicios/corte", { bearer: big.h.session("admin") })).json.plan.status, "blocked");
+      await big.tick(60);
+      assert.equal(big.h.sqlite.prepare("SELECT COUNT(*) AS n FROM service_actions").get().n, 0);
+      big.h.restore();
+
+      // e) Solo de día: la hora llega de noche y el corte espera a las 10:00.
+      const night = await scenario({});
+      await night.tick(0);
+      clock.t = Date.UTC(Number(chile.year), Number(chile.month) - 1, 24, 3, 0, 0); // ~00:00 en Chile
+      await night.h.call("GET", "/api/mikrotik/cola?nodo=peleco", { token: tokenPeleco });
+      assert.equal(night.h.sqlite.prepare("SELECT COUNT(*) AS n FROM service_actions").get().n, 0, "de noche no se corta");
+      night.h.restore();
+
+      // f) Con el modo "reconnect" no se planea ningún corte.
+      const off = await scenario({ SERVICE_CONTROL_MODE: "reconnect" });
+      await off.tick(0);
+      assert.equal(off.h.sqlite.prepare("SELECT COUNT(*) AS n FROM service_cut_plans").get().n, 0);
+      assert.equal((await off.h.call("GET", "/api/servicios/corte", { bearer: off.h.session("admin") })).json.enabled, false);
+      off.h.restore();
+    } finally {
+      globalThis.Date = RealDate;
+    }
   }
 
   fs.rmSync(tmpFile, { force: true });

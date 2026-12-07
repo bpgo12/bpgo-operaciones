@@ -18,3 +18,37 @@
 .svc-note[data-kind="warn"] {
   color: #8a5a00;
 }
+
+/* Barra del corte masivo (freno): visible en cualquier pantalla del panel mientras haya un corte anunciado o en curso. */
+.svc-cut-bar {
+  position: fixed;
+  left: 50%;
+  bottom: 16px;
+  transform: translateX(-50%);
+  z-index: 9999;
+  width: min(720px, calc(100vw - 24px));
+  max-height: 70vh;
+  overflow: auto;
+  background: #fff8e6;
+  border: 2px solid #d9a400;
+  border-radius: 12px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.25);
+  padding: 12px 14px;
+  font-size: 0.95rem;
+  color: #3a2f00;
+}
+
+.svc-cut-bar[data-kind="stopped"] { background: #eef2f1; border-color: #8a9a96; color: #27332f; }
+.svc-cut-bar[data-kind="done"] { background: #e6f5ee; border-color: #0b6b4f; color: #0a3d2d; }
+.svc-cut-bar[data-kind="blocked"] { background: #fdeaea; border-color: #a32424; color: #5a1010; }
+
+.svc-cut-bar strong { display: block; margin-bottom: 4px; }
+.svc-cut-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+.svc-cut-bar .svc-cut-stop { background: #a32424; color: #fff; border: 0; border-radius: 8px; padding: 8px 16px; font-weight: 700; cursor: pointer; }
+.svc-cut-bar .svc-cut-more { background: transparent; border: 1px solid currentColor; border-radius: 8px; padding: 8px 12px; cursor: pointer; color: inherit; }
+.svc-cut-list { margin: 8px 0 0; padding-left: 18px; columns: 2; font-size: 0.85rem; }
+.svc-cut-list li { break-inside: avoid; }
+
+@media (max-width: 640px) {
+  .svc-cut-list { columns: 1; }
+}

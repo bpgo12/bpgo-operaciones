@@ -5426,8 +5426,10 @@ let cutListCache = null; // respuesta de /api/servicios/cortes durante 30 s (evi
 const SMARTOLT_REFRESH_EVERY_MS = 5 * 60 * 1000;
 let serviceTablesReady = false;
 
+// "cut" = reconexión + corte masivo del día 23 (con aviso previo y botón Detener).
 function serviceControlMode(env) {
-  return String(env?.SERVICE_CONTROL_MODE || "off").trim().toLowerCase() === "reconnect" ? "reconnect" : "off";
+  const mode = String(env?.SERVICE_CONTROL_MODE || "off").replace(/^﻿/, "").trim().toLowerCase();
+  return mode === "cut" ? "cut" : mode === "reconnect" ? "reconnect" : "off";
 }
 
 function serviceAutoReconnect(env) {
@@ -5599,6 +5601,13 @@ async function ensureServiceControlTables(env) {
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS mikrotik_users (node TEXT NOT NULL, username TEXT NOT NULL, profile TEXT, seen_at TEXT, PRIMARY KEY (node, username))`).run();
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS smartolt_onus (external_id TEXT PRIMARY KEY, name TEXT, name_key TEXT, admin_status TEXT, seen_at TEXT)`).run();
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS service_control_state (key TEXT PRIMARY KEY, value TEXT, updated_at TEXT)`).run();
+  // Corte masivo: un plan por mes (anunciado -> en curso -> terminado, o detenido) y una fila por cliente.
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS service_cut_plans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, month TEXT NOT NULL UNIQUE, status TEXT NOT NULL, cut_at INTEGER NOT NULL, summary TEXT,
+    stopped_by TEXT, stopped_at TEXT, executed_at TEXT, created_at TEXT DEFAULT (datetime('now')))`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS service_cut_items (
+    plan_id INTEGER NOT NULL, key TEXT NOT NULL, name TEXT, phone TEXT, sector TEXT, system TEXT NOT NULL, node TEXT, username TEXT, device_key TEXT,
+    previous_profile TEXT, status TEXT NOT NULL DEFAULT 'pending', detail TEXT, done_at TEXT, PRIMARY KEY (plan_id, key))`).run();
   serviceTablesReady = true;
 }
 
@@ -5671,13 +5680,19 @@ async function enableSmartOltOnu(env, externalId) {
 
 async function queueMikrotikReconnect(env, entry, actor) {
   await ensureServiceControlTables(env);
-  const profile = mikrotikProfileFor(env, entry.node, entry.speed);
-  if (!profile) return { ok: false, error: `No reconozco la velocidad del plan "${entry.plan || "sin plan"}" para elegir el perfil.` };
   const known = await env.DB.prepare("SELECT username FROM mikrotik_users WHERE node = ?").bind(entry.node).all();
   const users = known.results || [];
   const match = users.find((item) => normalizeServiceName(item.username) === (entry.deviceKey || entry.key));
   if (users.length && !match) return { ok: false, error: `No encontré el usuario "${entry.deviceKey || entry.key}" en el MikroTik de ${entry.node}. Revisa cómo está escrito el nombre.` };
   const username = match?.username || entry.deviceKey || entry.key;
+  // Si el propio sistema lo cortó, vuelve al perfil que tenía antes del corte (así no se le cambia la velocidad por un plan mal escrito en la planilla).
+  const before = await env.DB.prepare("SELECT previous_profile FROM service_cut_items WHERE node = ? AND lower(username) = lower(?) AND status = 'done' AND COALESCE(previous_profile, '') != '' ORDER BY rowid DESC LIMIT 1")
+    .bind(entry.node, username).first().catch(() => null);
+  const profile = before?.previous_profile || mikrotikProfileFor(env, entry.node, entry.speed);
+  if (!profile) return { ok: false, error: `No reconozco la velocidad del plan "${entry.plan || "sin plan"}" para elegir el perfil.` };
+  // Un corte que aún no llegó al router se cancela: pagó antes de que se ejecutara.
+  await env.DB.prepare("UPDATE service_actions SET status = 'expired', detail = 'Cancelada: el cliente se reconecta.' WHERE system = 'mikrotik' AND node = ? AND username = ? AND action = 'cut' AND status = 'pending'")
+    .bind(entry.node, username).run().catch(() => null);
   const pending = await env.DB.prepare("SELECT id FROM service_actions WHERE system = 'mikrotik' AND node = ? AND username = ? AND action = 'reconnect' AND status = 'pending'").bind(entry.node, username).first();
   if (pending) return { ok: true, queued: true, system: "mikrotik", node: entry.node, actionId: pending.id, profile, already: true };
   await env.DB.prepare(`INSERT INTO service_actions (service_key, customer_name, node, system, action, username, target_profile, requested_by)
@@ -5782,6 +5797,241 @@ async function maybeReconcileServices(env) {
   return reconcileServices(env).catch(() => null);
 }
 
+// ================= Corte masivo (modo "cut") =================
+// Regla (Carlos, 2026-12-07): 60 minutos después del mensaje del día 23 se corta a quien siga sin pagar. Antes de cortar se anuncia la lista a Carlos
+// (WhatsApp + barra en el panel) y hay un freno: el botón Detener. Nunca se corta: a los excluidos (SERVICE_CUT_EXCLUDE, secreto), a quien figura PAGADO o
+// CORTADO/RETIRADO, a quien tiene un comprobante en revisión, a quien no tiene equipo identificado, ni más de SERVICE_CUT_MAX clientes de una vez.
+const SERVICE_CUT_DELAY_MS = 60 * 60 * 1000;
+const SERVICE_CUT_LEAD_MS = 20 * 60 * 1000; // el aviso sale al menos 20 minutos antes del corte
+const SERVICE_CUT_BATCH = 6;
+const SERVICE_CUT_DEFAULT_MAX = 150;
+const SERVICE_CUT_TICK_MS = 60 * 1000;
+const MIKROTIK_MORA_PROFILE_NAME = "Moroso";
+
+function serviceCutExcludedKeys(env) {
+  const raw = String(env?.SERVICE_CUT_EXCLUDE || "").replace(/^﻿/, "").trim();
+  let names = [];
+  if (raw) {
+    try { const parsed = JSON.parse(raw); names = Array.isArray(parsed) ? parsed.map(String) : []; } catch { names = raw.split(/[;\r\n]+/); }
+  }
+  return new Set(names.map((name) => normalizeServiceName(name)).filter(Boolean));
+}
+
+function serviceCutMax(env) {
+  const value = Number(String(env?.SERVICE_CUT_MAX || "").trim());
+  return Number.isFinite(value) && value > 0 ? value : SERVICE_CUT_DEFAULT_MAX;
+}
+
+function sqliteUtcMs(text) {
+  const ms = Date.parse(`${String(text || "").trim().replace(" ", "T")}Z`);
+  return Number.isFinite(ms) ? ms : Number.NaN;
+}
+
+// Solo se corta de día: entre las 10:00 y las 20:30 (hora de Chile).
+function inServiceCutWindow(now) {
+  const minutes = chileClock(now).minutes;
+  return minutes >= 10 * 60 && minutes < 20 * 60 + 30;
+}
+
+async function disableSmartOltOnu(env, externalId) {
+  const result = await smartOltCall(env, `/onu/disable/${encodeURIComponent(externalId)}`, "POST");
+  if (result.ok) await env.DB.prepare("UPDATE smartolt_onus SET admin_status = 'disabled' WHERE external_id = ?").bind(externalId).run().catch(() => null);
+  return result;
+}
+
+// A quién se cortaría hoy: los avisados el día 23 (con mensaje aceptado por WhatsApp) que SIGUEN sin pagar según la planilla leída ahora.
+async function computeServiceCutCandidates(env, now = new Date()) {
+  await ensureServiceControlTables(env);
+  await ensureBillingAutomationTables(env);
+  const month = billingMonthKey(now);
+  const fresh = await fetchFreshBillingSource(env);
+  const sheet = serviceSheetRows(fresh.rows, now);
+  if (!sheet.ok) return { ok: false, error: "La planilla no tiene las columnas esperadas.", cut: [], skipped: [] };
+  await applyServiceNameAliases(env, sheet.list).catch(() => []);
+  const excluded = serviceCutExcludedKeys(env);
+  const queue = (await env.DB.prepare(`SELECT q.phone, q.customer_name FROM billing_suspension_queue q
+    WHERE q.billing_month = ? AND q.status IN ('pending', 'suspended') AND EXISTS (
+      SELECT 1 FROM billing_automation_sends s WHERE s.billing_month = q.billing_month AND s.stage = 'day23' AND s.phone = q.phone AND s.is_test = 0
+        AND s.status IN ('accepted', 'sent', 'delivered', 'read'))`).bind(month).all()).results || [];
+  const users = (await env.DB.prepare("SELECT node, username, profile FROM mikrotik_users").all()).results || [];
+  const onus = (await env.DB.prepare("SELECT external_id, name_key, admin_status FROM smartolt_onus").all()).results || [];
+  const cut = [];
+  const skipped = [];
+  const skip = (name, reason, key) => skipped.push({ name, reason, key });
+  for (const row of queue) {
+    const phone = normalizeComparablePhone(row.phone);
+    const entries = sheet.list.filter((item) => item.phone === phone);
+    const name = row.customer_name || "(sin nombre)";
+    if (entries.length !== 1) { skip(name, entries.length ? "más de un servicio con ese teléfono" : "no figura en la planilla"); continue; }
+    const entry = entries[0];
+    if (BILLING_HARD_CUT_PATTERN.test(entry.accountStatus)) { skip(entry.name, `figura ${entry.accountStatus}`, entry.key); continue; }
+    if (entry.monthStatus === "PAGADO") { skip(entry.name, "ya pagó", entry.key); continue; }
+    if (entry.monthStatus && !/SUSPEND/.test(entry.monthStatus)) { skip(entry.name, `el mes figura ${entry.monthStatus}`, entry.key); continue; }
+    if (excluded.has(entry.key) || excluded.has(entry.deviceKey)) { skip(entry.name, "en la lista de excluidos", entry.key); continue; }
+    const review = await env.DB.prepare("SELECT 1 AS found FROM receipt_payment_log WHERE phone LIKE ? AND decision = 'review' AND registered = 0 AND created_at > datetime('now', '-3 days') LIMIT 1")
+      .bind(`%${entry.phone}`).first().catch(() => null);
+    if (review) { skip(entry.name, "tiene un comprobante en revisión", entry.key); continue; }
+    if (entry.node) {
+      const user = users.find((item) => item.node === entry.node && normalizeServiceName(item.username) === entry.deviceKey);
+      if (!user) { skip(entry.name, `sin usuario en el router de ${entry.node}`, entry.key); continue; }
+      if (String(user.profile || "").toLowerCase() === MIKROTIK_MORA_PROFILE) { skip(entry.name, "ya estaba cortado", entry.key); continue; }
+      if (!String(user.profile || "").trim()) { skip(entry.name, "el router no informó su perfil", entry.key); continue; }
+      cut.push({ key: entry.key, name: entry.name, phone: entry.phone, sector: entry.sector, system: "mikrotik", node: entry.node, username: user.username, deviceKey: entry.deviceKey });
+    } else {
+      const mine = onus.filter((onu) => onu.name_key === entry.deviceKey);
+      if (!mine.length) { skip(entry.name, "sin ONU en SmartOLT", entry.key); continue; }
+      if (mine.every((onu) => onu.admin_status === "disabled")) { skip(entry.name, "ya estaba cortado", entry.key); continue; }
+      cut.push({ key: entry.key, name: entry.name, phone: entry.phone, sector: entry.sector, system: "smartolt", node: null, username: null, deviceKey: entry.deviceKey });
+    }
+  }
+  return { ok: true, cut, skipped };
+}
+
+async function notifyServiceCut(env, title, text, idSuffix) {
+  const credentials = await getWhatsAppCredentials(env).catch(() => null);
+  if (!credentials) return;
+  await notifyStaff(env, credentials, "carlos", title, "Corte masivo", "interno", text, { sourceMessageId: `service-cut:${idSuffix}` }).catch(() => null);
+}
+
+function chileTimeLabel(ms) {
+  return new Intl.DateTimeFormat("es-CL", { timeZone: "America/Santiago", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).format(new Date(ms));
+}
+
+// Crea (una sola vez por mes) el plan de corte cuando ya salió el mensaje del día 23 y falta menos de 20 minutos para cumplirse la hora.
+async function createServiceCutPlanIfDue(env, month, now) {
+  const day = chileDateParts(now).day;
+  if (day < 23 || day > 27) return null;
+  await ensureBillingAutomationTables(env);
+  const run = await env.DB.prepare("SELECT 1 AS found FROM billing_automation_runs WHERE billing_month = ? AND stage = 'day23' AND status = 'completed' AND sent_count > 0 LIMIT 1").bind(month).first();
+  if (!run) return null;
+  const waiting = await env.DB.prepare("SELECT COUNT(*) AS n FROM billing_automation_sends WHERE billing_month = ? AND stage = 'day23' AND is_test = 0 AND status = 'pending'").bind(month).first();
+  if (Number(waiting?.n || 0) > 0) return null;
+  const last = await env.DB.prepare("SELECT MAX(created_at) AS at FROM billing_automation_sends WHERE billing_month = ? AND stage = 'day23' AND is_test = 0 AND status IN ('accepted', 'sent', 'delivered', 'read')").bind(month).first();
+  const lastMs = sqliteUtcMs(last?.at);
+  if (!Number.isFinite(lastMs)) return null;
+  const nowMs = now.getTime();
+  if (nowMs < lastMs + SERVICE_CUT_DELAY_MS - SERVICE_CUT_LEAD_MS) return null;
+  if (smartOltBase(env)) await refreshSmartOltOnus(env).catch(() => null);
+  const computed = await computeServiceCutCandidates(env, now).catch(() => null);
+  if (!computed?.ok) return null; // la planilla no respondió: se reintenta en el siguiente latido
+  const total = computed.cut.length;
+  const status = total === 0 ? "done" : total > serviceCutMax(env) ? "blocked" : "announced";
+  const cutAt = Math.max(lastMs + SERVICE_CUT_DELAY_MS, nowMs + SERVICE_CUT_LEAD_MS);
+  const created = await env.DB.prepare("INSERT OR IGNORE INTO service_cut_plans (month, status, cut_at, summary) VALUES (?, ?, ?, ?)")
+    .bind(month, status, cutAt, JSON.stringify({ skipped: computed.skipped.map((item) => ({ name: item.name, reason: item.reason })) })).run();
+  if (!created?.meta?.changes) return null; // otro latido ya lo creó
+  const plan = await env.DB.prepare("SELECT id FROM service_cut_plans WHERE month = ?").bind(month).first();
+  for (const item of computed.cut) {
+    await env.DB.prepare("INSERT OR IGNORE INTO service_cut_items (plan_id, key, name, phone, sector, system, node, username, device_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .bind(plan.id, item.key, item.name, item.phone, item.sector, item.system, item.node, item.username, item.deviceKey).run();
+  }
+  const mk = computed.cut.filter((item) => item.system === "mikrotik").length;
+  if (status === "done") await notifyServiceCut(env, "Corte del día 23", "Hoy no hay clientes por cortar: todos los avisados pagaron o están excluidos.", `${month}:empty`);
+  else if (status === "blocked") await notifyServiceCut(env, "Corte detenido", `Por seguridad NO se cortará: la lista tiene ${total} clientes y el máximo permitido es ${serviceCutMax(env)}. Revisa la planilla antes de seguir.`, `${month}:blocked`);
+  else await notifyServiceCut(env, "Corte programado", `A las ${chileTimeLabel(cutAt)} se cortará el servicio a ${total} clientes que no pagaron (SmartOLT ${total - mk}, MikroTik ${mk}). Revisa la lista en Operaciones y pulsa Detener si algo está mal. Si no pulsas nada, se corta.`, `${month}:announce`);
+  return { created: true, status, total };
+}
+
+// Hora cumplida: se vuelve a leer la planilla (quien pagó entremedio se salva) y se pasa a "en curso".
+async function startServiceCutPlan(env, plan, now) {
+  if (smartOltBase(env)) await refreshSmartOltOnus(env).catch(() => null); // la lista de ONU no puede estar vieja al cortar
+  const computed = await computeServiceCutCandidates(env, now).catch(() => null);
+  if (!computed?.ok) return;
+  const keep = new Set(computed.cut.map((item) => item.key));
+  const reasons = new Map(computed.skipped.map((item) => [item.key, item.reason]));
+  const claimed = await env.DB.prepare("UPDATE service_cut_plans SET status = 'running' WHERE id = ? AND status = 'announced'").bind(plan.id).run();
+  if (!claimed?.meta?.changes) return;
+  const items = (await env.DB.prepare("SELECT key FROM service_cut_items WHERE plan_id = ? AND status = 'pending'").bind(plan.id).all()).results || [];
+  for (const item of items) {
+    if (keep.has(item.key)) continue;
+    await env.DB.prepare("UPDATE service_cut_items SET status = 'skipped', detail = ?, done_at = datetime('now') WHERE plan_id = ? AND key = ? AND status = 'pending'")
+      .bind(reasons.get(item.key) || "ya no figura pendiente", plan.id, item.key).run();
+  }
+}
+
+async function cutServiceItem(env, plan, item) {
+  if (item.system === "mikrotik") {
+    const user = await env.DB.prepare("SELECT profile FROM mikrotik_users WHERE node = ? AND username = ?").bind(item.node, item.username).first();
+    if (!user) return { status: "failed", detail: "el usuario ya no está en el router" };
+    if (String(user.profile || "").toLowerCase() === MIKROTIK_MORA_PROFILE) return { status: "skipped", detail: "ya estaba cortado" };
+    await env.DB.prepare(`INSERT INTO service_actions (service_key, customer_name, node, system, action, username, target_profile, requested_by)
+      VALUES (?, ?, ?, 'mikrotik', 'cut', ?, ?, 'corte automático')`).bind(item.key, item.name, item.node, item.username, MIKROTIK_MORA_PROFILE_NAME).run();
+    return { status: "done", detail: "orden enviada al router", previousProfile: user.profile };
+  }
+  const onus = (await env.DB.prepare("SELECT external_id, admin_status FROM smartolt_onus WHERE name_key = ?").bind(item.device_key).all()).results || [];
+  if (!onus.length) return { status: "failed", detail: "sin ONU en SmartOLT" };
+  let disabled = 0;
+  for (const onu of onus) {
+    if (onu.admin_status === "disabled") continue;
+    const result = await disableSmartOltOnu(env, onu.external_id);
+    await env.DB.prepare("INSERT INTO service_actions (service_key, customer_name, node, system, action, username, status, detail, requested_by, done_at) VALUES (?, ?, ?, 'smartolt', 'cut', ?, ?, ?, 'corte automático', datetime('now'))")
+      .bind(item.key, item.name, item.sector, onu.external_id, result.ok ? "done" : "failed", result.ok ? null : result.error || "error").run();
+    if (!result.ok) return { status: "failed", detail: `SmartOLT no deshabilitó la ONU: ${result.error || "error"}` };
+    disabled += 1;
+  }
+  return disabled ? { status: "done", detail: "ONU deshabilitada" } : { status: "skipped", detail: "ya estaba cortado" };
+}
+
+async function processServiceCutBatch(env, plan) {
+  const current = await env.DB.prepare("SELECT status FROM service_cut_plans WHERE id = ?").bind(plan.id).first();
+  if (!current || current.status !== "running") return;
+  const items = (await env.DB.prepare("SELECT * FROM service_cut_items WHERE plan_id = ? AND status = 'pending' ORDER BY rowid LIMIT ?").bind(plan.id, SERVICE_CUT_BATCH).all()).results || [];
+  for (const item of items) {
+    const result = await cutServiceItem(env, plan, item).catch((error) => ({ status: "failed", detail: String(error?.message || error).slice(0, 120) }));
+    await env.DB.prepare("UPDATE service_cut_items SET status = ?, detail = ?, previous_profile = ?, done_at = datetime('now') WHERE plan_id = ? AND key = ?")
+      .bind(result.status, result.detail || null, result.previousProfile || null, plan.id, item.key).run();
+  }
+  const left = await env.DB.prepare("SELECT COUNT(*) AS n FROM service_cut_items WHERE plan_id = ? AND status = 'pending'").bind(plan.id).first();
+  if (Number(left?.n || 0) > 0) return;
+  const finished = await env.DB.prepare("UPDATE service_cut_plans SET status = 'done', executed_at = datetime('now') WHERE id = ? AND status = 'running'").bind(plan.id).run();
+  if (!finished?.meta?.changes) return;
+  const counts = (await env.DB.prepare("SELECT status, COUNT(*) AS n FROM service_cut_items WHERE plan_id = ? GROUP BY status").bind(plan.id).all()).results || [];
+  const count = (status) => Number(counts.find((row) => row.status === status)?.n || 0);
+  await notifyServiceCut(env, "Corte terminado", `Corte del día 23 terminado: ${count("done")} cortados, ${count("skipped")} salvados (pagaron o ya estaban cortados) y ${count("failed")} con error. Detalle en Operaciones.`, `${plan.month}:done`);
+}
+
+// Un paso del corte: crea el plan, lo ejecuta cuando llega la hora (solo de día) o continúa un corte a medias. Se llama desde el latido de los routers.
+async function advanceServiceCut(env, now = new Date()) {
+  if (serviceControlMode(env) !== "cut") return null;
+  await ensureServiceControlTables(env);
+  const month = billingMonthKey(now);
+  const plan = await env.DB.prepare("SELECT id, month, status, cut_at FROM service_cut_plans WHERE month = ?").bind(month).first();
+  if (!plan) return createServiceCutPlanIfDue(env, month, now);
+  if (plan.status === "announced" && now.getTime() > Number(plan.cut_at) + 36 * 60 * 60 * 1000) {
+    await env.DB.prepare("UPDATE service_cut_plans SET status = 'expired' WHERE id = ? AND status = 'announced'").bind(plan.id).run();
+    return null;
+  }
+  if (plan.status === "announced" && now.getTime() >= Number(plan.cut_at) && inServiceCutWindow(now)) {
+    await startServiceCutPlan(env, plan, now);
+    const started = await env.DB.prepare("SELECT status FROM service_cut_plans WHERE id = ?").bind(plan.id).first();
+    if (started?.status === "running") await processServiceCutBatch(env, plan);
+    return { started: true };
+  }
+  if (plan.status === "running") await processServiceCutBatch(env, plan);
+  return null;
+}
+
+async function maybeAdvanceServiceCut(env) {
+  if (serviceControlMode(env) !== "cut") return null;
+  await ensureServiceControlTables(env);
+  const last = await env.DB.prepare("SELECT value FROM service_control_state WHERE key = 'cut_tick'").first();
+  if (last && Date.now() - Number(last.value || 0) < SERVICE_CUT_TICK_MS) return null;
+  await env.DB.prepare("INSERT INTO service_control_state (key, value, updated_at) VALUES ('cut_tick', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
+    .bind(String(Date.now())).run();
+  return advanceServiceCut(env).catch(() => null);
+}
+
+async function serviceCutPlanView(env, month) {
+  const plan = await env.DB.prepare("SELECT id, month, status, cut_at, summary, stopped_by, stopped_at, executed_at FROM service_cut_plans WHERE month = ?").bind(month).first();
+  if (!plan) return null;
+  const items = (await env.DB.prepare("SELECT name, sector, system, status, detail FROM service_cut_items WHERE plan_id = ? ORDER BY rowid").bind(plan.id).all()).results || [];
+  let skipped = [];
+  try { skipped = JSON.parse(plan.summary || "{}").skipped || []; } catch { skipped = []; }
+  const counts = items.reduce((map, item) => ({ ...map, [item.status]: (map[item.status] || 0) + 1 }), {});
+  return { month: plan.month, status: plan.status, cutAt: new Date(Number(plan.cut_at)).toISOString(), cutAtLabel: chileTimeLabel(Number(plan.cut_at)),
+    stoppedBy: plan.stopped_by, executedAt: plan.executed_at, total: items.length, counts, items, skipped };
+}
+
 async function handleServiceControlRoute(request, env, url, ctx) {
   const path = url.pathname;
   if (!path.startsWith("/api/servicios/") && !path.startsWith("/api/mikrotik/")) return null;
@@ -5797,24 +6047,29 @@ async function handleServiceControlRoute(request, env, url, ctx) {
       await env.DB.prepare("INSERT INTO service_control_state (key, value, updated_at) VALUES (?, ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
         .bind(`router_seen:${node}`, String(Date.now())).run().catch(() => null);
       if (serviceControlMode(env) === "off") return new Response("", { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
-      if (ctx?.waitUntil) ctx.waitUntil(maybeReconcileServices(env).catch(() => null));
+      if (ctx?.waitUntil) {
+        ctx.waitUntil(maybeReconcileServices(env).catch(() => null));
+        ctx.waitUntil(maybeAdvanceServiceCut(env).catch(() => null));
+      }
       const rows = (await env.DB.prepare("SELECT id, action, username, target_profile FROM service_actions WHERE system = 'mikrotik' AND node = ? AND status = 'pending' ORDER BY id LIMIT 20").bind(node).all()).results || [];
       const safe = (value) => /^[A-Za-z0-9._ À-ÿ-]+$/.test(String(value || "")) && !/^\s|\s$/.test(String(value || ""));
-      const lines = rows.filter((row) => safe(row.username) && safe(row.target_profile)).map((row) => `${row.id};${row.action};${row.username};${row.target_profile}`);
+      // Para el router, cortar y reconectar son lo mismo: poner un perfil y cerrar la sesión (así los scripts ya instalados no hay que cambiarlos).
+      const lines = rows.filter((row) => safe(row.username) && safe(row.target_profile)).map((row) => `${row.id};${row.action === "cut" ? "reconnect" : row.action};${row.username};${row.target_profile}`);
       return new Response(lines.join(","), { headers: { "content-type": "text/plain", "cache-control": "no-store" } });
     }
     if (path === "/api/mikrotik/confirmar" && request.method === "POST") {
       const id = Number(url.searchParams.get("id"));
       const ok = url.searchParams.get("ok") === "1";
       const detail = String(url.searchParams.get("detalle") || "").slice(0, 160);
-      const action = await env.DB.prepare("SELECT id, username, target_profile, customer_name FROM service_actions WHERE id = ? AND system = 'mikrotik' AND node = ? AND status = 'pending'").bind(id, node).first();
+      const action = await env.DB.prepare("SELECT id, action, username, target_profile, customer_name FROM service_actions WHERE id = ? AND system = 'mikrotik' AND node = ? AND status = 'pending'").bind(id, node).first();
       if (!action) return json({ ok: true, ignored: true });
       await env.DB.prepare("UPDATE service_actions SET status = ?, detail = ?, done_at = datetime('now') WHERE id = ?").bind(ok ? "done" : "failed", detail || null, id).run();
       if (ok) await env.DB.prepare("UPDATE mikrotik_users SET profile = ?, seen_at = datetime('now') WHERE node = ? AND username = ?").bind(action.target_profile, node, action.username).run().catch(() => null);
       else {
         const credentials = await getWhatsAppCredentials(env).catch(() => null);
-        if (credentials) await notifyStaff(env, credentials, "carlos", "Reconexión fallida", action.customer_name || action.username, "interno",
-          `El MikroTik de ${node} no pudo reconectar a ${action.username}: ${detail || "sin detalle"}. Revisa el usuario en el router.`, { sourceMessageId: `service-fail:${id}` }).catch(() => null);
+        const cutting = action.action === "cut";
+        if (credentials) await notifyStaff(env, credentials, "carlos", cutting ? "Corte fallido" : "Reconexión fallida", action.customer_name || action.username, "interno",
+          `El MikroTik de ${node} no pudo ${cutting ? "cortar" : "reconectar"} a ${action.username}: ${detail || "sin detalle"}. Revisa el usuario en el router.`, { sourceMessageId: `service-fail:${id}` }).catch(() => null);
       }
       return json({ ok: true });
     }
@@ -5856,6 +6111,35 @@ async function handleServiceControlRoute(request, env, url, ctx) {
     const data = { ok: true, enabled: true, cortes };
     if (smartOltOk) cutListCache = { at: Date.now(), data };
     return json(data);
+  }
+  // Corte masivo: estado del plan del mes (para la barra con el botón Detener). Con ?vista=1 (superadmin) muestra a quién se cortaría ahora, sin cortar nada.
+  if (path === "/api/servicios/corte" && request.method === "GET") {
+    if (serviceControlMode(env) !== "cut") return json({ ok: true, enabled: false, plan: null });
+    if (url.searchParams.get("vista") === "1") {
+      if (session.role !== "super_admin") return json({ ok: false, error: "Solo un superadministrador." }, 403);
+      const preview = await computeServiceCutCandidates(env).catch((error) => ({ ok: false, error: String(error?.message || error).slice(0, 160) }));
+      return json({ ok: preview.ok, error: preview.error, cortaria: (preview.cut || []).map((item) => ({ name: item.name, sector: item.sector, system: item.system })), salvaria: preview.skipped || [] });
+    }
+    return json({ ok: true, enabled: true, plan: await serviceCutPlanView(env, billingMonthKey()) });
+  }
+  if (path === "/api/servicios/corte/detener" && request.method === "POST") {
+    if (serviceControlMode(env) !== "cut") return json({ ok: false, error: "El corte masivo está apagado." }, 409);
+    const month = billingMonthKey();
+    const plan = await env.DB.prepare("SELECT id FROM service_cut_plans WHERE month = ?").bind(month).first();
+    const stopped = plan ? await env.DB.prepare("UPDATE service_cut_plans SET status = 'stopped', stopped_by = ?, stopped_at = datetime('now') WHERE id = ? AND status IN ('announced', 'running')").bind(session.username || session.role || "panel", plan.id).run() : null;
+    if (!stopped?.meta?.changes) return json({ ok: false, error: "No hay un corte pendiente que detener." }, 409);
+    await env.DB.prepare("UPDATE service_cut_items SET status = 'stopped', detail = 'Detenido desde el panel.' WHERE plan_id = ? AND status = 'pending'").bind(plan.id).run();
+    return json({ ok: true, plan: await serviceCutPlanView(env, month) });
+  }
+  if (path === "/api/servicios/corte/reanudar" && request.method === "POST") {
+    if (serviceControlMode(env) !== "cut") return json({ ok: false, error: "El corte masivo está apagado." }, 409);
+    const month = billingMonthKey();
+    const plan = await env.DB.prepare("SELECT id, cut_at FROM service_cut_plans WHERE month = ?").bind(month).first();
+    const resumed = plan ? await env.DB.prepare("UPDATE service_cut_plans SET status = 'announced', cut_at = ?, stopped_by = NULL, stopped_at = NULL WHERE id = ? AND status = 'stopped'")
+      .bind(Math.max(Number(plan.cut_at), Date.now() + SERVICE_CUT_LEAD_MS), plan.id).run() : null;
+    if (!resumed?.meta?.changes) return json({ ok: false, error: "No hay un corte detenido que reanudar." }, 409);
+    await env.DB.prepare("UPDATE service_cut_items SET status = 'pending', detail = NULL WHERE plan_id = ? AND status = 'stopped'").bind(plan.id).run();
+    return json({ ok: true, plan: await serviceCutPlanView(env, month) });
   }
   if (path === "/api/servicios/reconectar" && request.method === "POST") {
     cutListCache = null;
