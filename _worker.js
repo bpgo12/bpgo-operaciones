@@ -6171,6 +6171,21 @@ async function handleServiceControlRoute(request, env, url, ctx) {
       body: JSON.stringify({ action: "updatePaymentStatus", phone: "56900000000", customerName: "PRUEBA SIN CLIENTE", billingMonth: month, status: "SUSPENDIDO" }) });
     return json({ ok: true, respuestaDeLaPlanilla: answer });
   }
+  // Prueba real del corte en SmartOLT (superadministrador): deshabilita SOLO la ONU de la oficina. Se reconecta con el botón Reconectar.
+  if (path === "/api/servicios/probar-corte-oficina" && request.method === "POST") {
+    if (session.role !== "super_admin") return json({ ok: false, error: "Solo un superadministrador." }, 403);
+    if (serviceControlMode(env) === "off") return json({ ok: false, error: "El control de servicio está apagado." }, 409);
+    if (!smartOltBase(env)) return json({ ok: false, error: "SmartOLT no está configurado." }, 503);
+    await refreshSmartOltOnus(env).catch(() => null);
+    const onus = (await env.DB.prepare("SELECT external_id, name, admin_status FROM smartolt_onus WHERE name_key = ?").bind(normalizeServiceName("OFICINA CAÑETE")).all()).results || [];
+    if (onus.length !== 1) return json({ ok: false, error: `Encontré ${onus.length} ONU llamadas "OFICINA CANETE"; la prueba necesita exactamente una.` }, 404);
+    cutListCache = null;
+    if (onus[0].admin_status === "disabled") return json({ ok: true, yaEstabaDeshabilitada: true });
+    const result = await disableSmartOltOnu(env, onus[0].external_id);
+    await env.DB.prepare("INSERT INTO service_actions (service_key, customer_name, node, system, action, username, status, detail, requested_by, done_at) VALUES (?, ?, NULL, 'smartolt', 'cut', ?, ?, ?, ?, datetime('now'))")
+      .bind(normalizeServiceName("OFICINA CAÑETE"), onus[0].name, onus[0].external_id, result.ok ? "done" : "failed", result.ok ? "prueba" : result.error || "error", session.username || "superadmin").run();
+    return result.ok ? json({ ok: true, deshabilitada: true, respuesta: "SmartOLT aceptó la orden" }) : json({ ok: false, error: `SmartOLT no deshabilitó la ONU: ${result.error || "error"}` }, 502);
+  }
   if (path === "/api/servicios/corte/detener" && request.method === "POST") {
     if (serviceControlMode(env) !== "cut") return json({ ok: false, error: "El corte masivo está apagado." }, 409);
     const month = billingMonthKey();

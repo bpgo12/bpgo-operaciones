@@ -375,6 +375,19 @@ async function harness(extraEnv) {
     h.restore();
   }
 
+  // 10b) Prueba del corte en SmartOLT con la ONU de la oficina: solo superadministrador, solo esa ONU.
+  {
+    const h = await harness({ SERVICE_CONTROL_MODE: "cut" });
+    h.smartOlt.onus.push({ unique_external_id: "SN0000OFIC", name: "OFICINA CANETE", administrative_status: "Enabled" });
+    assert.equal((await h.call("POST", "/api/servicios/probar-corte-oficina", { bearer: h.session("admin") })).status, 403);
+    const done = await h.call("POST", "/api/servicios/probar-corte-oficina", { bearer: h.session("super_admin") });
+    assert.equal(done.json.deshabilitada, true, done.text);
+    assert.deepEqual(h.smartOlt.disabled, ["SN0000OFIC"], "solo la ONU de la oficina");
+    assert.equal((await h.call("POST", "/api/servicios/probar-corte-oficina", { bearer: h.session("super_admin") })).json.yaEstabaDeshabilitada, true);
+    assert.equal(h.smartOlt.disabled.length, 1, "no repite la orden");
+    h.restore();
+  }
+
   // 11) Corte masivo: anuncio previo, freno (Detener / Reanudar), exclusiones, salvados y reconexión al perfil anterior.
   {
     const RealDate = Date;
