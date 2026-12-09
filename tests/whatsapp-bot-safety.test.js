@@ -990,6 +990,26 @@ assert.doesNotMatch(worker, /Cliente ya registrado consulta por contratación\/v
     assert.equal(ctx.api.customerStatesPaymentPending(value), false, `${value} no debe escalar por pago pendiente`);
   }
   assert.match(worker, /customerStatesPaymentPending\(inboundBurstText\(context\.history, inboundMessage\?\.text\)\)\) \{\s*\n\s*return \{ action: "escalate"/);
+  // 2026-12-09: cambiar/bajar/dar de baja un plan lo resuelve una persona (no pago, no embudo de venta). La glosa "plan básico" de una transferencia no cuenta.
+  vm.runInContext(`${functionSource("isPlanChangeRequest")}; this.api.isPlanChangeRequest = isPlanChangeRequest;`, ctx);
+  for (const value of ["Hola, si cancelo y me cambio al internet básico solo para el celular", "quiero cambiar de plan", "necesito el cambio de plan",
+    "me gustaría bajar mi plan", "tienen un plan más barato?", "quiero un plan de menor velocidad", "quiero subir la velocidad de mi plan", "necesito darme de baja"]) {
+    assert.equal(ctx.api.isPlanChangeRequest(value), true, `${value} debe ir a una persona como cambio de plan`);
+  }
+  for (const value of ["Canc. Internet plan básico saludos", "hola buenas tardes", "quiero pagar mi plan", "mi plan es de 100 megas", "el internet está lento", "cuánto cuesta el plan oro",
+    "ya pagué el plan de diciembre", "tengo el pago pendiente", "no tengo internet", "No gracias no puedo subir mi plan"]) {
+    assert.equal(ctx.api.isPlanChangeRequest(value), false, `${value} no es un cambio de plan`);
+  }
+  // La glosa de la transferencia que el cliente escribe tras enviar la imagen confirma que es un comprobante de pago.
+  vm.runInContext(`${functionSource("cyberNormalize")}; ${functionSource("classifyReceiptConfirmation")}; this.api.classifyReceiptConfirmation = classifyReceiptConfirmation;`, ctx);
+  assert.equal(ctx.api.classifyReceiptConfirmation("Canc. Internet plan básico saludos"), "yes");
+  assert.equal(ctx.api.classifyReceiptConfirmation("Pago mensualidad diciembre"), "yes");
+  assert.equal(ctx.api.classifyReceiptConfirmation("no, es otra cosa"), "no");
+  assert.match(worker, /isPlanChangeRequest\(text\) && !isOptOutMessage\(text\)[\s\S]{0,200}escalatePlanChange\(/);
+  assert.match(worker, /if \(await conversationAboutPlanChange\(env, phone\)\) \{\s*\n\s*await escalatePlanChange/, "new_customer_request no abre el embudo en medio de un cambio de plan");
+  assert.match(worker, /if \(await conversationAboutPlanChange\(env, row\.phone\)\.catch\(\(\) => false\)\) continue;/, "el bot no retoma un cambio de plan en manos de una persona");
+  assert.match(worker, /interruptedSale \|\| receiptFlowOpen \|\|/, "el embudo de venta no consume el texto del comprobante");
+  assert.match(worker, /async function sendBotReply\([^)]*\) \{\s*\n\s*if \(await humanJustWrote\(env, phone\)\) return/, "el bot no contesta encima de un mensaje humano reciente");
   // Orden de Carlos (2026-12-09): cualquier problema para pagar => datos de transferencia de inmediato (no agente).
   for (const value of ["Me da error al intentar pagar", "no puedo pagar", "tengo problemas con la pagina", "la pagina no me deja pagar", "no me carga el portal de pago",
     "me sale error al pagar con la tarjeta", "no pude pagar", "me rechaza la tarjeta", "puedo cancelar sin entrar a la pagina", "no logro ingresar a la pagina",

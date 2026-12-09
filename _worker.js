@@ -904,6 +904,8 @@ async function takeOverUnansweredHumanChats(env) {
     // También un nombre o RUT suelto: es la respuesta a "¿a nombre de quién?" de un trámite que el equipo ya cerró a mano.
     if ((hasExplicitPaymentIntent(row.message_text) || holderFromText(row.message_text, true)) && !String(row.message_text).includes("?")
       && await paymentConfirmedBeforeMessage(env, row.phone, row.created_at).catch(() => false)) continue;
+    // 2026-12-09: un cambio de plan que lleva una persona no se retoma con el bot (abría el embudo de venta); el aviso de chats sin responder cubre la espera.
+    if (await conversationAboutPlanChange(env, row.phone).catch(() => false)) continue;
     // OJO: runBotForInboundMessages ya hace su propio claim de `retake:<id>` (el id del mensaje sintético).
     // Si acá se reclamara ese mismo id, el bot lo vería como "ya procesado" y saltaría el mensaje: la sesión
     // volvía a modo bot pero NUNCA se respondía (bug real 2026-10-05, 56912000009). Por eso esta marca usa
@@ -1368,7 +1370,19 @@ async function updateStaffNotificationStatus(env, item) {
       next === "failed" ? error.message : null, next === "failed" ? error.details : null, row.id).run();
 }
 
+// Caso real (2026-12-09): una persona de BPGO escribió desde la app de WhatsApp Business y 3 segundos después el bot (que ya estaba procesando
+// el mensaje del cliente) respondió encima ("Necesitamos que nos compartas tu ubicación"). Si el equipo escribió a mano en los últimos
+// 2 minutos, el bot no contesta aunque su procesamiento haya empezado antes. Los motivos de escalamiento del propio bot no entran aquí.
+const HUMAN_JUST_WROTE_MS = 120 * 1000;
+async function humanJustWrote(env, phone) {
+  const row = await getBotSessionRow(env, phone).catch(() => null);
+  if (!row || row.mode !== "human" || !MANUAL_TAKEOVER_REASONS.has(row.escalation_reason)) return false;
+  const updatedMs = parseSqliteDatetime(row.updated_at);
+  return Number.isFinite(updatedMs) && Date.now() - updatedMs >= 0 && Date.now() - updatedMs < HUMAN_JUST_WROTE_MS;
+}
+
 async function sendBotReply(env, credentials, phone, text, preferAudio) {
+  if (await humanJustWrote(env, phone)) return { ok: true, skipped: "human_just_wrote" };
   if (preferAudio) {
     const audioBytes = await synthesizeSpeech(env, text).catch(() => null);
     if (audioBytes) {
@@ -1960,6 +1974,41 @@ function customerStatesPaymentPending(value) {
     || /\b(pago|pagos|mensualidad|cuenta|mes)\b.{0,25}\bpendientes?\b/.test(text);
 }
 
+// Caso real (2026-12-09): un cliente existente escribió "si cancelo y me cambio al internet básico solo para el celular" (bajar de plan). El bot lo leyó
+// como pago ("cancelo"), después como prospecto nuevo (pidió sector y ubicación para "factibilidad") y mezcló el comprobante con el embudo de venta.
+// Cambiar, bajar, subir o dar de baja un plan lo resuelve una persona; nunca el embudo de contratación ni el bot.
+// "plan básico" suelto NO cuenta: es la glosa típica de una transferencia ("Canc. Internet plan básico").
+function isPlanChangeRequest(value) {
+  const text = String(value || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/\s+/g, " ").trim();
+  if (!text) return false;
+  // Rechazar una oferta ("no gracias, no puedo subir mi plan") no es pedir un cambio.
+  if (/\bno\b.{0,15}\b(puedo|quiero|necesito|me interesa|me conviene)\b.{0,12}\b(subir|mejorar|aumentar|cambiar)/.test(text)) return false;
+  return /\bcambi\w*\b.{0,25}\bplan(es)?\b/.test(text)
+    || /\b(bajar|bajarme|rebajar|reducir|disminuir|subir|subirme|aumentar|mejorar|mejorarme)\b.{0,25}\b(plan|velocidad)\b/.test(text)
+    || /\b(cambi\w*|pas\w*|baj\w*)\b.{0,30}\b(basico|barato|economico|menor velocidad|menos velocidad|mas lento)\b/.test(text)
+    || /\bplan(es)?\b.{0,12}\b(mas|de menor|de menos)\b.{0,8}\b(barato|economico|bajo|chico|pequeno|velocidad)\b/.test(text)
+    || /\b(menor|menos) velocidad\b/.test(text)
+    || /\b(darme de baja|dar de baja|dar termino|dar por terminado|terminar (el )?contrato|cancelar (el )?contrato|baja del servicio)\b/.test(text);
+}
+
+// ¿La conversación de las últimas horas (cliente y equipo) trata de un cambio de plan? Así el bot no retoma ni abre el embudo de venta a media gestión.
+async function conversationAboutPlanChange(env, phone, hours = 24) {
+  const since = new Date(Date.now() - hours * 3600000).toISOString();
+  const rows = (await env.DB.prepare(`SELECT message_text FROM whatsapp_inbox_messages WHERE phone = ? AND created_at >= ?
+    AND COALESCE(TRIM(message_text), '') != '' ORDER BY created_at DESC LIMIT 25`).bind(phone, since).all().catch(() => ({ results: [] }))).results || [];
+  return rows.some((row) => isPlanChangeRequest(row.message_text));
+}
+
+// Un cliente que pide cambiar de plan pasa a una persona (con aviso), y cualquier solicitud de contratación nueva abierta por error se cancela.
+async function escalatePlanChange(env, credentials, phone, message, preferAudio, detail) {
+  await env.DB.prepare("UPDATE whatsapp_sales_leads SET status = 'cancelled', updated_at = datetime('now') WHERE phone = ? AND status IN ('awaiting_sector','awaiting_location','awaiting_group_clarification')").bind(phone).run().catch(() => null);
+  await setBotSessionMode(env, phone, "human", "bot_escalated");
+  await sendBotReply(env, credentials, phone, "Ya te comunico con un agente de BPGO, en breve te responde por acá. 🙌", preferAudio);
+  const transcript = await buildRecentTranscript(env, phone, 6).catch(() => "");
+  await notifyStaff(env, credentials, "carlos", "Cambio de plan", await getKnownAccountName(env, phone).catch(() => null), phone,
+    [detail || "El cliente pide cambiar, bajar o dar de baja su plan: lo resuelve una persona.", transcript].filter(Boolean).join("\n"), { sourceMessageId: message?.id || message?.messageId || null }).catch(() => null);
+}
+
 function needsBankDataDirectly(value) {
   if (paymentProblemMessage(value)) return true;
   const text = String(value || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, " ").trim();
@@ -2456,7 +2505,7 @@ async function humanTookOver(env, phone) {
 function classifyReceiptConfirmation(text) {
   const normalized = cyberNormalize(text);
   if (/\b(no|nop|nope|no es|no era|equivocad[oa]|me equivoque|por error)\b/.test(normalized) && !/\b(si|claro|correcto)\b/.test(normalized)) return "no";
-  if (/\b(si|sii+|sip|claro|correcto|asi es|exacto|efectivamente|ese es|es mi comprobante|es el comprobante|comprobante|pago|pague|transferencia|deposito)\b/.test(normalized)) return "yes";
+  if (/\b(si|sii+|sip|claro|correcto|asi es|exacto|efectivamente|ese es|es mi comprobante|es el comprobante|comprobante|pago|pague|transferencia|deposito|canc|cancelacion|abono|mensualidad)\b/.test(normalized)) return "yes";
   return "other";
 }
 
@@ -3317,6 +3366,12 @@ async function executeBotAction(env, credentials, phone, action, message) {
     // desde acá en adelante -- nunca se vuelve a llamar al modelo mientras haya una solicitud
     // en curso (ver el chequeo de whatsapp_sales_leads en runBotForInboundMessages).
     await ensureWhatsAppBotTables(env);
+    // Caso real (2026-12-09): cliente existente en gestión de cambio de plan con una persona; contestó su sector y el bot lo tomó como prospecto
+    // nuevo ("envíanos tu ubicación"). Si la conversación reciente trata de cambio de plan, no se abre el embudo de venta: sigue una persona.
+    if (await conversationAboutPlanChange(env, phone)) {
+      await escalatePlanChange(env, credentials, phone, message, preferAudio, "El bot iba a abrir una solicitud de contratación nueva, pero la conversación reciente es un cambio de plan.");
+      return;
+    }
     const install = await findScheduledInstallation(env, phone).catch(() => null);
     if (install?.plannedDate) {
       await sendBotReply(env, credentials, phone,
@@ -3988,6 +4043,13 @@ async function runBotForInboundMessages(env, changes) {
             `El cliente pidió atención humana.\n${await buildRecentTranscript(env, phone, 6).catch(() => String(text).slice(0, 150))}`, { sourceMessageId: message.id }).catch(() => null);
           continue;
         }
+        // Cambiar, bajar o dar de baja un plan (2026-12-09): lo resuelve una persona; no es pago ni contratación nueva. Un prospecto que ya eligió
+        // plan o entrega datos de instalación sigue en el embudo (ahí "cambiar el plan" es elegir otro).
+        if (!isStaffPhone && message.type === "text" && String(text || "").trim() && isPlanChangeRequest(text) && !isOptOutMessage(text)
+          && !(salesLead && ["awaiting_plan", "awaiting_installation_data"].includes(salesLead.status))) {
+          await escalatePlanChange(env, credentials, phone, message, preferAudio, `Mensaje del cliente: "${String(text).trim().slice(0, 200)}"`);
+          continue;
+        }
         if (String(text || "").trim() && !isOptOutMessage(text) && (isInstallationPaymentQuestion(text) || salesLeadPaying)) {
           await sendBotReply(env, credentials, phone, `Al momento de la instalación se paga el costo de instalación ($${INSTALLATION_COST.toLocaleString("es-CL")}) más el mes de servicio por adelantado, proporcional a los días que resten del mes. No se cobra en la boleta. 😊\n\nCualquier otra duda, escríbenos.`, preferAudio);
           continue;
@@ -4005,7 +4067,13 @@ async function runBotForInboundMessages(env, changes) {
         if (!isStaffPhone && balanceQuestion && await handleBalanceFlow(env, credentials, phone, text, message, preferAudio)) continue;
         const changedTopic = attachment || (!isSalesPlanInfoQuestion(text) && /\b(sin internet|sin conexion|luz roja|no tengo internet|se cayo el internet|quiero contratar|hay cobertura|quiero cancelar (?:el )?mes)\b/.test(cyberNormalize(text)));
         const interruptedSale = changedTopic && !/\b(quiero contratar|hay cobertura)\b/.test(cyberNormalize(text));
-        const funnelYields = Boolean(salesLead) && (interruptedSale ||
+        // Caso real (2026-12-09): el cliente mandó el comprobante y luego escribió la glosa de la transferencia ("Canc. Internet plan básico saludos");
+        // con un embudo de venta abierto, ese texto se tomó como respuesta del embudo ("envíanos tu ubicación"). Mientras el flujo del comprobante
+        // espera respuesta, el texto es del comprobante.
+        await ensureReceiptTables(env);
+        const receiptFlowOpen = !isStaffPhone && message.type === "text" && Boolean(await env.DB.prepare("SELECT 1 AS found FROM whatsapp_receipt_flows WHERE phone = ? AND updated_at >= datetime('now', ?)")
+          .bind(phone, `-${RECEIPT_FLOW_TTL_HOURS} hours`).first().catch(() => null));
+        const funnelYields = Boolean(salesLead) && (interruptedSale || receiptFlowOpen ||
           (["awaiting_sector", "awaiting_location", "awaiting_factibilidad", "awaiting_group_clarification"].includes(salesLead.status)
             && (mentionsBillingTopic(text) || hasExplicitPaymentIntent(text) || techMention))
           // Con el plan ya elegido o pidiendo datos, solo un pago YA hecho o una falla técnica sacan al cliente del embudo
