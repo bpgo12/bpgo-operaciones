@@ -84,7 +84,31 @@ const manual = api.billingEligibilityFromRows(suspRows, new Date("2026-09-23T16:
 assert.deepEqual(Array.from(manual.eligible, (item) => item.customerName), ["Suspendido mes", "Pendiente normal"]);
 assert.equal(manual.excluded.find((item) => item.customerName === "Retirado mes").reason, "inactive_or_suspended");
 assert.equal(manual.excluded.find((item) => item.customerName === "Cortado estado").reason, "inactive_or_suspended");
-assert.match(worker, /billingEligibilityFromRows\(source\.rows, new Date\(\), await pendingPaymentReceiptPhones\(env, month\), \{ includeSuspended: true \}\)/);
+assert.match(worker, /billingEligibilityFromRows\(source\.rows, new Date\(\), await pendingPaymentReceiptPhones\(env, month\),\s*\{ includeSuspended: true, deferredPhones: billingDeferredPhoneKeys\(env, chileDateParts\(\)\.day\) \}\)/);
+
+// 2026-12-09: clientes con otra fecha de pago (amarillos en la planilla) no entran al envío manual antes del día 20; los CORTADO siguen
+// excluidos por su propio motivo y los demás clientes no cambian.
+const defRows = [headers,
+  ["30", "Otra fecha", "A", "Norte", "912345700", "Plan", "$21.300", "", "", "", "ACTIVO"],
+  ["31", "Otra fecha cortado", "A", "Norte", "912345701", "Plan", "$21.300", "", "", "", "CORTADO"],
+  ["32", "Normal", "A", "Norte", "912345702", "Plan", "$21.300", "", "", "", "ACTIVO"],
+];
+const defer = new Set(["12345700", "12345701"]);
+const conDefer = api.billingEligibilityFromRows(defRows, new Date("2026-09-09T16:00:00Z"), new Set(), { includeSuspended: true, deferredPhones: defer });
+assert.deepEqual(Array.from(conDefer.eligible, (item) => item.customerName), ["Normal"]);
+assert.equal(conDefer.excluded.find((item) => item.customerName === "Otra fecha").reason, "deferred_pay_date");
+assert.equal(conDefer.excluded.find((item) => item.customerName === "Otra fecha cortado").reason, "inactive_or_suspended");
+const sinDefer = api.billingEligibilityFromRows(defRows, new Date("2026-09-09T16:00:00Z"), new Set(), { includeSuspended: true });
+assert.deepEqual(Array.from(sinDefer.eligible, (item) => item.customerName), ["Otra fecha", "Normal"]);
+// El secreto solo rige antes del día 20 y tolera BOM, saltos de línea, JSON y números con formato.
+const ctx2 = { Set, String, Number, Array, JSON };
+vm.createContext(ctx2);
+vm.runInContext(`${functionSource("billingDeferredPhoneKeys")}; this.f = billingDeferredPhoneKeys;`, ctx2);
+assert.deepEqual(Array.from(ctx2.f({ BILLING_DEFER_PHONES: "﻿9 1234 5700;912345702\r\n" }, 9)).sort(), ["12345700", "12345702"]);
+assert.deepEqual(Array.from(ctx2.f({ BILLING_DEFER_PHONES: '["912345700"]' }, 19)), ["12345700"]);
+assert.equal(ctx2.f({ BILLING_DEFER_PHONES: "912345700" }, 20).size, 0);
+assert.equal(ctx2.f({ BILLING_DEFER_PHONES: "912345700" }, 25).size, 0);
+assert.equal(ctx2.f({}, 9).size, 0);
 
 for (const name of ["Retirado en el mes", "Retirado en estado", "Cortado en el mes", "Cortado"]) {
   const found = parsed.excluded.find((item) => item.customerName === name);

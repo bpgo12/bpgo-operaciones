@@ -4466,8 +4466,20 @@ const BILLING_CUT_PATTERN = /CORTAD|CORTE|SUSPEND|INACTIV|RETIRAD|DE BAJA/;
 // El envío manual ("Enviar lote por API", includeSuspended) sí cobra a los suspendidos para que paguen y los reconecten; la cobranza automática
 // (aviso de suspensión de los días 20/22/23) NO les escribe, porque ya están suspendidos.
 const BILLING_HARD_CUT_PATTERN = /CORTAD|CORTE|INACTIV|RETIRAD|DE BAJA/;
+// Teléfonos (secreto BILLING_DEFER_PHONES: JSON o separados por ; , o salto de línea) de clientes con otra fecha de pago. Se comparan por los
+// últimos 8 dígitos. Solo se aplican al envío MANUAL antes del día 20; la cobranza automática del 20 en adelante los incluye normalmente.
+function billingDeferredPhoneKeys(env, day) {
+  if (!(Number(day) < 20)) return new Set();
+  const raw = String(env?.BILLING_DEFER_PHONES || "").replace(/^﻿/, "").trim();
+  let list = [];
+  if (raw) {
+    try { const parsed = JSON.parse(raw); list = Array.isArray(parsed) ? parsed.map(String) : []; } catch { list = raw.split(/[;,\r\n]+/); }
+  }
+  return new Set(list.map((value) => String(value).replace(/\D/g, "").slice(-8)).filter((value) => value.length === 8));
+}
 function billingEligibilityFromRows(rows, date = new Date(), _ignoredPendingReceiptPhones = new Set(), options = null) {
   const includeSuspended = Boolean(options?.includeSuspended);
+  const deferredPhones = options?.deferredPhones instanceof Set && options.deferredPhones.size ? options.deferredPhones : null;
   const cutPattern = includeSuspended ? BILLING_HARD_CUT_PATTERN : BILLING_CUT_PATTERN;
   const columns = billingSheetColumns(rows, date);
   if (Object.values(columns).some((index) => index < 0)) {
@@ -4500,6 +4512,8 @@ function billingEligibilityFromRows(rows, date = new Date(), _ignoredPendingRece
     // 2026-10-24: "cortado", "retirado" (y suspendido/inactivo/de baja) significan lo mismo: el cliente ya no es parte de BPGO. Se reconoce tanto en
     // ESTADO BPGO como en la celda del mes (donde la planilla escribe "RETIRADO"), y nunca recibe cobranza.
     else if (cutPattern.test(item.accountStatus) || cutPattern.test(item.monthStatus)) reason = "inactive_or_suspended";
+    // 2026-12-09: clientes con otra fecha de pago (amarillos en la planilla madre): no entran al envío masivo de inicio de mes.
+    else if (deferredPhones && deferredPhones.has(item.phone.slice(-8))) reason = "deferred_pay_date";
     else if (item.monthStatus && !(includeSuspended && /SUSPEND/.test(item.monthStatus))) reason = "month_not_pending";
     else if (!(item.amount > 0)) reason = "non_positive_amount";
     (reason ? excluded : eligible).push(reason ? { ...item, reason } : item);
@@ -5327,7 +5341,8 @@ async function sendBillingMessages(request, env) {
         error: "No se pudo leer la planilla de Google; no se envió ningún mensaje.", results: [] }, { status: 502 });
     }
     const month = BILLING_MONTHS_ES[chileDateParts().month - 1];
-    const eligibility = billingEligibilityFromRows(source.rows, new Date(), await pendingPaymentReceiptPhones(env, month), { includeSuspended: true });
+    const eligibility = billingEligibilityFromRows(source.rows, new Date(), await pendingPaymentReceiptPhones(env, month),
+      { includeSuspended: true, deferredPhones: billingDeferredPhoneKeys(env, chileDateParts().day) });
     if (!eligibility.ok) {
       return Response.json({ ok: false, sent: 0, skipped: 0, failed: 0, excluded: 0, error: eligibility.error, results: [] }, { status: 422 });
     }
@@ -6266,6 +6281,7 @@ const BILLING_EXCLUSION_LABELS = {
   invalid_phone: "Excluido: teléfono inválido en la planilla",
   pending_receipt: "Excluido: comprobante de pago en revisión",
   not_in_sheet: "Excluido: no figura en la planilla",
+  deferred_pay_date: "Excluido: otra fecha de pago (se cobra desde el recordatorio del día 20)",
 };
 
 function toBase64Url(value) {
