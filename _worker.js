@@ -1929,7 +1929,27 @@ const PAYMENT_PORTAL_REPLY = "Puedes pagar tu mensualidad con tarjeta de débito
 const WEBPAY_FIRST_MARKER = "Puedes pagar en un minuto con tarjeta";
 const WEBPAY_FIRST_REPLY = "Puedes pagar en un minuto con tarjeta de débito o crédito, de forma segura, acá 💳:\nhttps://bpgo.cl/pagar";
 
+// Orden de Carlos (2026-12-09): ante CUALQUIER problema para pagar ("me da error al intentar pagar", "no puedo pagar", "problemas con la p\u00e1gina",
+// "no me deja", "sin entrar a la p\u00e1gina") el bot entrega de inmediato los datos de transferencia; nunca pasa a un agente por esto.
+function paymentProblemMessage(value) {
+  const text = String(value || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, " ").trim();
+  const webWord = "(?:pagina|portal|link|enlace|web|webpay|sitio)";
+  const payWord = "(?:pagar|pagarlo|pago|pagos|pagina|portal|link|enlace|web|webpay|sitio|tarjeta|transaccion)";
+  // Se exige cercania y una estructura de "problema CON el pago/la pagina" para no confundir "problema de internet" ni "no aparece ningun pago en el banco".
+  return new RegExp("\\b(?:error|errores|falla|fallo|fallando)\\b.{0,14}\\b" + payWord + "\\b").test(text)
+    || new RegExp("\\b(?:problema|problemas|inconveniente|inconvenientes|complicacion|bloqueo)\\b.{0,12}\\b(?:con|para|al|en|de|del|a)\\b.{0,15}\\b" + payWord + "\\b").test(text)
+    || new RegExp("\\b" + webWord + "\\b.{0,30}\\b(?:error|falla|fallo|problema|problemas|no (?:funciona|carga|abre|responde|sirve|deja|me deja|me funciona|me carga|me abre|resulta|me resulta))\\b").test(text)
+    || new RegExp("\\bno (?:me )?(?:funciona|carga|abre|responde|sirve|deja|resulta)\\b.{0,25}\\b" + webWord + "\\b").test(text)
+    || /\b(?:pago|pagos)\b.{0,6}\bno (?:funciona|carga|abre|me deja|deja)\b/.test(text)
+    || /\bno (?:puedo|pude|logro|logre|he podido|he logrado|podria|podre|se puede|se pudo|me deja|me dejo|me permite|consigo|consegui)\b.{0,25}\b(?:pagar|pagarlo|pago|hacer el pago|realizar el pago)\b/.test(text)
+    || /\bno (?:puedo|pude|logro|logre|he podido|he logrado)\b.{0,20}\b(?:ingresar|entrar|acceder|abrir|conectar)\b.{0,25}\b(?:pagina|portal|link|web|sitio)\b/.test(text)
+    || /\b(?:rechaz\w*|declin\w*)\b.{0,25}\b(?:tarjeta|pago|compra|transaccion)\b/.test(text)
+    || /\b(?:tarjeta|pago|compra|transaccion)\b.{0,25}\b(?:rechaz\w*|declin\w*)\b/.test(text)
+    || /\bsin\s+(?:entrar|estrar|ingresar|usar|ir|pasar|tener que (?:entrar|ingresar|ir))\b.{0,20}\b(?:pagina|portal|link|web|sitio)\b/.test(text);
+}
+
 function needsBankDataDirectly(value) {
+  if (paymentProblemMessage(value)) return true;
   const text = String(value || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, " ").trim();
   // Pedido explícito de los datos de la cuenta ("datos de cuenta para hacer pago", "cuál es la cuenta", "número de cuenta"): se entregan.
   if (/\b(datos|numero|n°)\b.{0,20}\b(cuenta|transferencia|transferir|deposito|depositar|banco)\b|\bcuenta (bancaria|para depositar|para transferir)\b|\b(cual|cuales) (es|son) (la|los) (cuenta|datos)\b|\b(dame|pasame|enviame|mandame|me das|me pasas|me envias|me mandas)\b.{0,12}\b(la cuenta|los datos)\b|\bdonde (deposito|transfiero|depositar|transferir)\b/.test(text)) return true;
@@ -1974,7 +1994,7 @@ function isAlternativePaymentRequest(value) {
     // cubre ambos órdenes naturales en español: "cuenta sigue siendo la misma" y "tiene la misma cuenta".
     || /\b(cuenta|datos)\b.{0,45}\b(sigue|siguen|misma|mismos)\b/.test(text)
     || /\b(sigue|siguen|misma|mismos)\b.{0,45}\b(cuenta|datos)\b/.test(text);
-  return linkProblem || asksAlternative;
+  return linkProblem || asksAlternative || paymentProblemMessage(value);
 }
 
 function isPaymentLinkRequest(value) {

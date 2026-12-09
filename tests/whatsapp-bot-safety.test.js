@@ -50,6 +50,7 @@ vm.runInContext(`
   ${functionSource("hasStrongReceiptEvidence")}
   ${functionSource("isPlausibleAccountName")}
   ${functionSource("isPaymentLinkRequest")}
+  ${functionSource("paymentProblemMessage")}
   ${functionSource("isAlternativePaymentRequest")}
   ${functionSource("briefCourtesyReply")}
   ${functionSource("externalConnectivityPaymentReply")}
@@ -110,6 +111,9 @@ for (const value of ["gracias", "ya pagué", "ahí está pagado gracias", "listo
 }
 for (const value of ["Me manda el link para pagar", "Dónde pago", "Pásame el enlace de pago", "Quiero pagar el plan"]) {
   assert.equal(api.isPaymentLinkRequest(value), true, `${value} must use the official payment portal`);
+}
+for (const value of ["Me da error al intentar pagar", "Tengo problemas con la página", "No me deja pagar"]) {
+  assert.equal(api.isAlternativePaymentRequest(value), true, `${value} must use transfer fallback`);
 }
 for (const value of ["La cuenta para depositar sigue siendo la misma cierto", "¿Cuál es la cuenta para depositar?", "Mándame la cuenta para transferir", "¿Puedo pagar por caja vecina?", "Hola tiene la misma cuenta", "Son los mismos datos"]) {
   assert.equal(api.isAlternativePaymentRequest(value), true, `${value} must use transfer fallback`);
@@ -850,7 +854,7 @@ assert.doesNotMatch(worker, /Sigue así hasta que el cliente confirme que afecta
 {
   const ctx = {};
   vm.createContext(ctx);
-  vm.runInContext(`${functionSource("isAlternativePaymentRequest")}; this.api = { isAlternativePaymentRequest };`, ctx);
+  vm.runInContext(`${functionSource("paymentProblemMessage")}; ${functionSource("isAlternativePaymentRequest")}; this.api = { isAlternativePaymentRequest };`, ctx);
   assert.equal(ctx.api.isAlternativePaymentRequest("Podrían enviar los datos De cuenta y nombre para hacer pago se me borraron"), true);
   assert.equal(ctx.api.isAlternativePaymentRequest("Hola no puedo pagar podría trasferir a la cuenta"), true);
   assert.equal(ctx.api.isAlternativePaymentRequest("no puedo pagar por la pagina"), true);
@@ -976,7 +980,16 @@ assert.doesNotMatch(worker, /Cliente ya registrado consulta por contratación\/v
 {
   const ctx = {};
   vm.createContext(ctx);
-  vm.runInContext(`${functionSource("needsBankDataDirectly")}; this.api = { needsBankDataDirectly };`, ctx);
+  vm.runInContext(`${functionSource("paymentProblemMessage")}; ${functionSource("needsBankDataDirectly")}; this.api = { needsBankDataDirectly, paymentProblemMessage };`, ctx);
+  // Orden de Carlos (2026-12-09): cualquier problema para pagar => datos de transferencia de inmediato (no agente).
+  for (const value of ["Me da error al intentar pagar", "no puedo pagar", "tengo problemas con la pagina", "la pagina no me deja pagar", "no me carga el portal de pago",
+    "me sale error al pagar con la tarjeta", "no pude pagar", "me rechaza la tarjeta", "puedo cancelar sin entrar a la pagina", "no logro ingresar a la pagina",
+    "el pago no funciona", "falla el link de pago"]) {
+    assert.equal(ctx.api.needsBankDataDirectly(value), true, `${value} debe recibir los datos de transferencia`);
+  }
+  for (const value of ["hola buenas tardes", "quiero pagar mi mensualidad", "el router me da error", "tengo problemas con el internet", "cuanto debo", "gracias", "mi wifi no funciona"]) {
+    assert.equal(ctx.api.paymentProblemMessage(value), false, `${value} no es un problema para pagar`);
+  }
   assert.equal(ctx.api.needsBankDataDirectly("no puedo pagar con tarjeta, me das la cuenta"), true);
   assert.equal(ctx.api.needsBankDataDirectly("el link no me funciona"), true);
   assert.equal(ctx.api.needsBankDataDirectly("voy a pagar en caja vecina"), true);
