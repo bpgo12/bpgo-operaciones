@@ -1000,6 +1000,16 @@ assert.doesNotMatch(worker, /Cliente ya registrado consulta por contratación\/v
     "ya pagué el plan de diciembre", "tengo el pago pendiente", "no tengo internet", "No gracias no puedo subir mi plan"]) {
     assert.equal(ctx.api.isPlanChangeRequest(value), false, `${value} no es un cambio de plan`);
   }
+  // 2026-12-09: "Yo cancele el 19 de noviembre y recién estamos a 9" no se contesta con "tu comprobante ya está en revisión": pasa a una persona.
+  vm.runInContext(`${functionSource("paidClaimNeedsHuman")}; this.api.paidClaimNeedsHuman = paidClaimNeedsHuman;`, ctx);
+  for (const value of ["Yo cancele el 19 de noviembre y recién estamos a 9", "pagué el 5 de noviembre", "ya pagué el mes pasado y me siguen escribiendo", "Hola de nuevo, yo ya pagué y recién estamos a 9"]) {
+    assert.equal(ctx.api.paidClaimNeedsHuman(value, 11), true, `${value} debe pasar a una persona`);
+  }
+  for (const value of ["ya pagué", "ya cancelé", "pagué ayer", "pagué diciembre", "hola buenas tardes", "¿ya pagué el mes pasado?", "quiero pagar noviembre"]) {
+    assert.equal(ctx.api.paidClaimNeedsHuman(value, 11), false, `${value} sigue el flujo normal de pago`);
+  }
+  assert.match(worker, /paidClaimNeedsHuman\(inboundBurstText\(context\.history, inboundMessage\?\.text\), chileDateParts\(\)\.month - 1\)\) \{\s*\n\s*return \{ action: "escalate"/);
+  assert.match(worker, /case_type='payment' AND status IN \('suggested','reviewing'\)\s*\n\s*AND created_at >= strftime\(/, "un comprobante de hace semanas sin cerrar no cuenta como 'en revisión'");
   // La glosa de la transferencia que el cliente escribe tras enviar la imagen confirma que es un comprobante de pago.
   vm.runInContext(`${functionSource("cyberNormalize")}; ${functionSource("classifyReceiptConfirmation")}; this.api.classifyReceiptConfirmation = classifyReceiptConfirmation;`, ctx);
   assert.equal(ctx.api.classifyReceiptConfirmation("Canc. Internet plan básico saludos"), "yes");

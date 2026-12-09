@@ -1014,7 +1014,8 @@ async function buildBotContext(env, phone, fallbackName) {
   const faq = await getBotFaqText(env);
   await ensureWhatsAppAutomationTable(env);
   const pendingReceipt = await env.DB.prepare(`SELECT 1 AS found FROM whatsapp_automation_cases
-    WHERE phone=? AND case_type='payment' AND status IN ('suggested','reviewing') LIMIT 1`).bind(phone).first();
+    WHERE phone=? AND case_type='payment' AND status IN ('suggested','reviewing')
+    AND created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-3 days') LIMIT 1`).bind(phone).first();
   return { history, customer, faq, hasPendingReceipt: Boolean(pendingReceipt) };
 }
 
@@ -2009,6 +2010,21 @@ async function escalatePlanChange(env, credentials, phone, message, preferAudio,
     [detail || "El cliente pide cambiar, bajar o dar de baja su plan: lo resuelve una persona.", transcript].filter(Boolean).join("\n"), { sourceMessageId: message?.id || message?.messageId || null }).catch(() => null);
 }
 
+// Caso real (2026-12-09): "Yo cancele el 19 de noviembre y recién estamos a 9" (reclamo por un recordatorio, con un pago de OTRO mes). El bot contestó "Tu comprobante
+// ya está en revisión", que no responde nada. Quien dice que pagó un mes que no es el actual, o reclama por la fecha ("recién estamos a 9"), lo atiende una persona
+// que revise la planilla; el bot no pide comprobante ni afirma que hay uno en revisión. "Cancelar" en Chile también es pagar. `currentMonthIndex` es 0-11.
+function paidClaimNeedsHuman(value, currentMonthIndex) {
+  const text = String(value || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/\s+/g, " ").trim();
+  if (!text || text.includes("?")) return false;
+  const claimsPaid = /\b(ya )?(cancele|cansele|cancelamos|cancelado|cancelada|pague|pagamos|pagado|pagada|transferi|deposite|abone)\b/.test(text);
+  if (!claimsPaid) return false;
+  const complaint = /\b(recien|apenas|solo|solamente) (estamos|vamos|es)\b|\bestamos (recien )?(a|en) (el )?\d{1,2}\b|\b(por que|para que|de que) (me )?(cobran|escriben|mandan|envian|recuerdan|llega|llegan)\b|\bya (pague|cancele|cancelamos|pagamos)\b.{0,40}\b(y|pero|sin embargo)\b.{0,25}\b(me (llega|cobran|escriben|mandan|recuerdan)|siguen|vuelven)\b/.test(text);
+  const months = ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"];
+  const mentioned = months.map((name, index) => (new RegExp(`\\b${name}\\b`).test(text) ? index : -1)).filter((index) => index >= 0);
+  const pastMonth = mentioned.some((index) => index !== currentMonthIndex) || /\b(mes pasado|mes anterior|hace (un )?mes|semana pasada)\b/.test(text);
+  return complaint || pastMonth;
+}
+
 function needsBankDataDirectly(value) {
   if (paymentProblemMessage(value)) return true;
   const text = String(value || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, " ").trim();
@@ -2195,6 +2211,10 @@ async function callBotResponder(env, context, inboundMessage, media) {
   // Quien ya pagó ("ya transferí", "hice el depósito") o manda un adjunto no pide datos: sigue el flujo de comprobantes.
   const presentingReceipt = isReceiptPresentation(inboundMessage?.text);
   const alreadyPaidClaim = presentingReceipt || /\b(ya )?(transferi|deposite|pague|pagamos|hice|realice|efectue|envie|adjunto)\b/.test(String(inboundMessage?.text || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, ""));
+  if (!media && inboundMessage?.type !== "image" && inboundMessage?.type !== "document" && !presentingReceipt
+    && paidClaimNeedsHuman(inboundBurstText(context.history, inboundMessage?.text), chileDateParts().month - 1)) {
+    return { action: "escalate", text: "Ya te comunico con un agente de BPGO, en breve te responde por ac\u00e1. \ud83d\ude4c", reason: "El cliente dice que pag\u00f3 otro mes o reclama por la fecha del recordatorio: una persona revisa la planilla." };
+  }
   // Entrega el comprobante en texto y no hay ning\u00fan adjunto que ver: no es una pregunta de c\u00f3mo pagar; se resuelve con el aviso de comprobante (ver payment_ack sin adjunto).
   if (presentingReceipt && !media) return { action: "payment_ack", text: "ok" };
   // Tras ofrecerle el portal, cualquier mención a la cuenta/transferencia/depósito es insistir: se le entregan los datos.
