@@ -981,6 +981,15 @@ assert.doesNotMatch(worker, /Cliente ya registrado consulta por contratación\/v
   const ctx = {};
   vm.createContext(ctx);
   vm.runInContext(`${functionSource("paymentProblemMessage")}; ${functionSource("needsBankDataDirectly")}; this.api = { needsBankDataDirectly, paymentProblemMessage };`, ctx);
+  // 2026-12-09: "Tengo el pago de diciembre" + "Pendiente" no lo resuelve el bot: pasa a un agente (no pide comprobante).
+  vm.runInContext(`${functionSource("customerStatesPaymentPending")}; this.api.customerStatesPaymentPending = customerStatesPaymentPending;`, ctx);
+  for (const value of ["Tengo el pago de diciembre Pendiente", "Tengo pendiente el pago de este mes", "se que tengo pendiente este mes, no me corten el servicio"]) {
+    assert.equal(ctx.api.customerStatesPaymentPending(value), true, `${value} debe pasar a un agente`);
+  }
+  for (const value of ["Tengo el pago de diciembre", "Pendiente", "¿Cuál pago está pendiente?", "Cómo que está pendiente", "No tengo pagos pendientes", "mi comprobante está pendiente de revisión", "queda un descuento pendiente", "ya pagué"]) {
+    assert.equal(ctx.api.customerStatesPaymentPending(value), false, `${value} no debe escalar por pago pendiente`);
+  }
+  assert.match(worker, /customerStatesPaymentPending\(inboundBurstText\(context\.history, inboundMessage\?\.text\)\)\) \{\s*\n\s*return \{ action: "escalate"/);
   // Orden de Carlos (2026-12-09): cualquier problema para pagar => datos de transferencia de inmediato (no agente).
   for (const value of ["Me da error al intentar pagar", "no puedo pagar", "tengo problemas con la pagina", "la pagina no me deja pagar", "no me carga el portal de pago",
     "me sale error al pagar con la tarjeta", "no pude pagar", "me rechaza la tarjeta", "puedo cancelar sin entrar a la pagina", "no logro ingresar a la pagina",

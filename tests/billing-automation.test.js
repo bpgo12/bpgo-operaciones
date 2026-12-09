@@ -33,6 +33,8 @@ vm.runInContext(`
   ${functionSource("normalizeSheetHeader")}
   ${functionSource("parseBillingAmount")}
   ${functionSource("billingSheetColumns")}
+  ${functionSource("billingLatePayerColumns")}
+  ${functionSource("billingIsHabitualLatePayer")}
   ${functionSource("billingEligibilityFromRows")}
   this.api={billingStageForDate,billingMonthKey,billingEligibilityFromRows};
 `, context);
@@ -84,7 +86,7 @@ const manual = api.billingEligibilityFromRows(suspRows, new Date("2026-09-23T16:
 assert.deepEqual(Array.from(manual.eligible, (item) => item.customerName), ["Suspendido mes", "Pendiente normal"]);
 assert.equal(manual.excluded.find((item) => item.customerName === "Retirado mes").reason, "inactive_or_suspended");
 assert.equal(manual.excluded.find((item) => item.customerName === "Cortado estado").reason, "inactive_or_suspended");
-assert.match(worker, /billingEligibilityFromRows\(source\.rows, new Date\(\), await pendingPaymentReceiptPhones\(env, month\),\s*\{ includeSuspended: true, deferredPhones: billingDeferredPhoneKeys\(env, chileDateParts\(\)\.day\) \}\)/);
+assert.match(worker, /billingEligibilityFromRows\(source\.rows, new Date\(\), await pendingPaymentReceiptPhones\(env, month\),\s*\{ includeSuspended: true, deferredPhones: billingDeferredPhoneKeys\(env, chileDateParts\(\)\.day\), deferLatePayers: chileDateParts\(\)\.day < 20 \}\)/);
 
 // 2026-12-09: clientes con otra fecha de pago (amarillos en la planilla) no entran al envío manual antes del día 20; los CORTADO siguen
 // excluidos por su propio motivo y los demás clientes no cambian.
@@ -100,6 +102,22 @@ assert.equal(conDefer.excluded.find((item) => item.customerName === "Otra fecha"
 assert.equal(conDefer.excluded.find((item) => item.customerName === "Otra fecha cortado").reason, "inactive_or_suspended");
 const sinDefer = api.billingEligibilityFromRows(defRows, new Date("2026-09-09T16:00:00Z"), new Set(), { includeSuspended: true });
 assert.deepEqual(Array.from(sinDefer.eligible, (item) => item.customerName), ["Otra fecha", "Normal"]);
+// Quien paga "tarde" por costumbre (los 3 meses anteriores PAGADO el día 22 o después) no recibe el envío manual de inicio de mes.
+const lateHeaders = ["ID del Cliente", "Nombre del Cliente", "Dirección", "SECTOR", "Teléfono", "Plan Contratado", "MONTO TOTAL", "septiembre", "Fecha Pago Septiembre", "octubre", "Fecha Pago Octubre", "noviembre", "Fecha Pago Noviembre", "diciembre", "Fecha Pago Diciembre", "ESTADO BPGO"];
+const lateRows = [lateHeaders,
+  ["40", "Paga el 24", "A", "Norte", "912345710", "Plan", "$21.300", "PAGADO", "24/09/2026", "PAGADO", "24/10/2026", "PAGADO", "25/11/2026", "", "", "ACTIVO"],
+  ["41", "Paga temprano", "A", "Norte", "912345711", "Plan", "$21.300", "PAGADO", "05/09/2026", "PAGADO", "04/10/2026", "PAGADO", "06/11/2026", "", "", "ACTIVO"],
+  ["42", "Una vez tarde", "A", "Norte", "912345712", "Plan", "$21.300", "PAGADO", "05/09/2026", "PAGADO", "24/10/2026", "PAGADO", "24/11/2026", "", "", "ACTIVO"],
+  ["43", "Sin historial", "A", "Norte", "912345713", "Plan", "$21.300", "", "", "PAGADO", "24/10/2026", "PAGADO", "24/11/2026", "", "", "ACTIVO"],
+  ["44", "Suspendido en octubre", "A", "Norte", "912345714", "Plan", "$21.300", "PAGADO", "24/09/2026", "SUSPENDIDO", "", "PAGADO", "24/11/2026", "", "", "ACTIVO"],
+];
+const decDate = new Date("2026-12-09T16:00:00Z");
+const conTarde = api.billingEligibilityFromRows(lateRows, decDate, new Set(), { includeSuspended: true, deferLatePayers: true });
+assert.deepEqual(Array.from(conTarde.eligible, (item) => item.customerName), ["Paga temprano", "Una vez tarde", "Sin historial", "Suspendido en octubre"]);
+assert.equal(conTarde.excluded.find((item) => item.customerName === "Paga el 24").reason, "deferred_pay_date");
+const sinTarde = api.billingEligibilityFromRows(lateRows, decDate, new Set(), { includeSuspended: true });
+assert.equal(sinTarde.eligible.length, 5, "sin la opción nadie queda excluido por pagar tarde");
+assert.match(worker, /deferLatePayers: chileDateParts\(\)\.day < 20/);
 // El secreto solo rige antes del día 20 y tolera BOM, saltos de línea, JSON y números con formato.
 const ctx2 = { Set, String, Number, Array, JSON };
 vm.createContext(ctx2);

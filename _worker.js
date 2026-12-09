@@ -1948,6 +1948,18 @@ function paymentProblemMessage(value) {
     || /\bsin\s+(?:entrar|estrar|ingresar|usar|ir|pasar|tener que (?:entrar|ingresar|ir))\b.{0,20}\b(?:pagina|portal|link|web|sitio)\b/.test(text);
 }
 
+// Caso real (2026-12-09): tras el recordatorio, "Tengo el pago de diciembre" + "Pendiente" (el cliente reconoce que debe y quizá pide plazo) se leyó como
+// "ya pagué" y el bot pidió el comprobante dos veces. Orden de Carlos: ese mensaje NO lo resuelve el bot; pasa a un agente. Solo afirmaciones
+// ("tengo ... pendiente"); las preguntas ("¿cuál pago está pendiente?") y los comprobantes/descuentos pendientes no cuentan.
+function customerStatesPaymentPending(value) {
+  const text = String(value || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/\s+/g, " ").trim();
+  if (!text || text.includes("?") || /^(que|cual|cuales|cuanto|como|por que|porque)\b/.test(text)) return false;
+  if (/\b(comprobante|revision|descuento|aprobacion|validacion|solicitud|reclamo|visita|tecnico)\b/.test(text)) return false;
+  if (/\bno\b.{0,15}\bpendientes?\b/.test(text) || /\bpendientes?\b.{0,10}\bno\b/.test(text)) return false;
+  return /\b(tengo|tenemos|me queda|queda|quedo|sigue)\b.{0,40}\bpendientes?\b/.test(text)
+    || /\b(pago|pagos|mensualidad|cuenta|mes)\b.{0,25}\bpendientes?\b/.test(text);
+}
+
 function needsBankDataDirectly(value) {
   if (paymentProblemMessage(value)) return true;
   const text = String(value || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/\s+/g, " ").trim();
@@ -2152,6 +2164,9 @@ async function callBotResponder(env, context, inboundMessage, media) {
       ? `El monto a pagar es ${formatCurrency(c.balance)}.\n\n` : "";
     if (alreadyOffered || needsBankDataDirectly(inboundMessage?.text)) return { action: "reply", text: amountLine + PAYMENT_TRANSFER_REPLY };
     return { action: "reply", text: amountLine + WEBPAY_FIRST_REPLY };
+  }
+  if (inboundMessage?.type !== "image" && inboundMessage?.type !== "document" && !alreadyPaidClaim && customerStatesPaymentPending(inboundBurstText(context.history, inboundMessage?.text))) {
+    return { action: "escalate", text: "Ya te comunico con un agente de BPGO, en breve te responde por acá. 🙌", reason: "El cliente indica que tiene el pago pendiente (posible aviso de plazo o fecha de pago): lo resuelve una persona." };
   }
   if (isPaymentLinkRequest(inboundMessage?.text)) return { action: "reply", text: PAYMENT_PORTAL_REPLY };
   if (isPaidQuickReply(inboundMessage?.text)) return { action: "reply", text: context.hasPendingReceipt
@@ -4497,8 +4512,30 @@ function billingDeferredPhoneKeys(env, day) {
   }
   return new Set(list.map((value) => String(value).replace(/\D/g, "").slice(-8)).filter((value) => value.length === 8));
 }
+// 2026-12-09: cliente que paga "tarde" por costumbre (los 3 meses anteriores PAGADO con fecha de pago el día 22 o después, p. ej. "yo pago los 24"):
+// el recordatorio de inicio de mes le molesta y lo escribe a reclamar. Se detecta en la propia planilla (columnas "Fecha Pago <mes>"), sin listas.
+function billingLatePayerColumns(headers, date) {
+  const month = chileDateParts(date).month;
+  const result = [];
+  for (let back = 1; back <= 3; back += 1) {
+    const name = BILLING_MONTHS_ES[(month - 1 - back + 12) % 12];
+    const dateIndex = headers.indexOf(`fecha pago ${name}`);
+    result.push(dateIndex > 0 && headers[dateIndex - 1] === name ? { statusIndex: dateIndex - 1, dateIndex } : null);
+  }
+  return result;
+}
+function billingIsHabitualLatePayer(row, latePayerColumns) {
+  if (!latePayerColumns.length || latePayerColumns.some((item) => !item)) return false;
+  return latePayerColumns.every(({ statusIndex, dateIndex }) => {
+    if (String(row[statusIndex] || "").trim().toUpperCase() !== "PAGADO") return false;
+    const day = String(row[dateIndex] || "").trim().match(/^(\d{1,2})[/-]\d{1,2}[/-]\d{2,4}/);
+    return Boolean(day) && Number(day[1]) >= 22;
+  });
+}
 function billingEligibilityFromRows(rows, date = new Date(), _ignoredPendingReceiptPhones = new Set(), options = null) {
   const includeSuspended = Boolean(options?.includeSuspended);
+  const deferLatePayers = Boolean(options?.deferLatePayers);
+  const latePayerColumns = deferLatePayers ? billingLatePayerColumns(Array.isArray(rows?.[0]) ? rows[0].map(normalizeSheetHeader) : [], date) : [];
   const deferredPhones = options?.deferredPhones instanceof Set && options.deferredPhones.size ? options.deferredPhones : null;
   const cutPattern = includeSuspended ? BILLING_HARD_CUT_PATTERN : BILLING_CUT_PATTERN;
   const columns = billingSheetColumns(rows, date);
@@ -4519,6 +4556,7 @@ function billingEligibilityFromRows(rows, date = new Date(), _ignoredPendingRece
       amount: parseBillingAmount(row[columns.amount]),
       monthStatus: String(row[columns.month] || "").trim().toUpperCase(),
       accountStatus: String(row[columns.accountStatus] || "").trim().toUpperCase(),
+      latePayer: deferLatePayers && billingIsHabitualLatePayer(row, latePayerColumns),
     });
   }
   const phoneCounts = candidates.reduce((map, item) => map.set(item.phone, (map.get(item.phone) || 0) + 1), new Map());
@@ -4533,7 +4571,7 @@ function billingEligibilityFromRows(rows, date = new Date(), _ignoredPendingRece
     // ESTADO BPGO como en la celda del mes (donde la planilla escribe "RETIRADO"), y nunca recibe cobranza.
     else if (cutPattern.test(item.accountStatus) || cutPattern.test(item.monthStatus)) reason = "inactive_or_suspended";
     // 2026-12-09: clientes con otra fecha de pago (amarillos en la planilla madre): no entran al envío masivo de inicio de mes.
-    else if (deferredPhones && deferredPhones.has(item.phone.slice(-8))) reason = "deferred_pay_date";
+    else if ((deferredPhones && deferredPhones.has(item.phone.slice(-8))) || item.latePayer) reason = "deferred_pay_date";
     else if (item.monthStatus && !(includeSuspended && /SUSPEND/.test(item.monthStatus))) reason = "month_not_pending";
     else if (!(item.amount > 0)) reason = "non_positive_amount";
     (reason ? excluded : eligible).push(reason ? { ...item, reason } : item);
@@ -5362,7 +5400,7 @@ async function sendBillingMessages(request, env) {
     }
     const month = BILLING_MONTHS_ES[chileDateParts().month - 1];
     const eligibility = billingEligibilityFromRows(source.rows, new Date(), await pendingPaymentReceiptPhones(env, month),
-      { includeSuspended: true, deferredPhones: billingDeferredPhoneKeys(env, chileDateParts().day) });
+      { includeSuspended: true, deferredPhones: billingDeferredPhoneKeys(env, chileDateParts().day), deferLatePayers: chileDateParts().day < 20 });
     if (!eligibility.ok) {
       return Response.json({ ok: false, sent: 0, skipped: 0, failed: 0, excluded: 0, error: eligibility.error, results: [] }, { status: 422 });
     }
