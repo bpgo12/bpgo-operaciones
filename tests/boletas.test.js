@@ -1,0 +1,50 @@
+"use strict";
+
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const worker = fs.readFileSync(path.join(__dirname, "..", "_worker.js"), "utf8");
+
+function functionSource(name) {
+  const start = worker.indexOf(`function ${name}(`);
+  assert.notEqual(start, -1, `missing ${name}`);
+  const brace = worker.indexOf("{", start);
+  let depth = 0;
+  for (let i = brace; i < worker.length; i += 1) {
+    if (worker[i] === "{") depth += 1;
+    else if (worker[i] === "}") { depth -= 1; if (depth === 0) return worker.slice(start, i + 1); }
+  }
+  throw new Error(`unterminated ${name}`);
+}
+
+const sandbox = {};
+vm.createContext(sandbox);
+vm.runInContext(`${functionSource("isBoletaEligibleCase")}\n${functionSource("boletaCustomerMessage")}`, sandbox);
+const { isBoletaEligibleCase, boletaCustomerMessage } = sandbox;
+
+// Solo pagos confirmados por una persona, con monto, y que no sean Webpay.
+assert.equal(isBoletaEligibleCase({ status: "approved", amount: 18000, decision_note: "Pago confirmado y aplicado a facturación vía botón de WhatsApp." }), true);
+assert.equal(isBoletaEligibleCase({ status: "approved", amount: 18000, decision_note: null }), true);
+assert.equal(isBoletaEligibleCase({ status: "approved", amount: 18000, decision_note: "Pago por Webpay ya registrado automáticamente en la planilla. Orden BPGO1." }), false);
+assert.equal(isBoletaEligibleCase({ status: "suggested", amount: 18000 }), false);
+assert.equal(isBoletaEligibleCase({ status: "dismissed", amount: 18000 }), false);
+assert.equal(isBoletaEligibleCase({ status: "approved", amount: 0 }), false);
+assert.equal(isBoletaEligibleCase({ status: "approved", amount: null }), false);
+assert.equal(isBoletaEligibleCase(null), false);
+
+const message = boletaCustomerMessage("1234", 18000, "diciembre");
+assert.match(message, /N° 1234/);
+assert.match(message, /\$18[.,\s]?000/);
+assert.match(message, /diciembre/);
+assert.doesNotMatch(boletaCustomerMessage("9", 18000, null), /correspondiente/);
+
+// Cableado: rutas con sesión, una sola boleta por pago (case_id UNIQUE) y sin credenciales del SII en el código.
+assert.match(worker, /case_id TEXT NOT NULL UNIQUE/);
+assert.match(worker, /url\.pathname === "\/api\/boletas\/pending"[\s\S]{0,200}readSession/);
+assert.match(worker, /url\.pathname === "\/api\/boletas\/issued"[\s\S]{0,200}readSession/);
+assert.match(worker, /INSERT OR IGNORE INTO boletas/);
+assert.ok(!/env\.SII_\w*(PASS|CLAVE|RUT)/i.test(worker), "el Worker no debe leer credenciales del SII");
+
+console.log("boletas.test.js OK");

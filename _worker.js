@@ -1415,6 +1415,90 @@ async function sendWhatsAppText(env, credentials, phone, text) {
   return { ok: metaResponse.ok, messageId, error: meta.error?.message };
 }
 
+// Boletas electrónicas (2026-12-10, pedido de Carlos): cuando un pago por transferencia o CajaVecina queda
+// confirmado (caso 'approved'), hay que emitir la boleta en el SII. La emisión la hace Carlos con su sesión del
+// SII (la clave tributaria es personal: este sistema nunca la recibe ni la guarda). Aquí vive lo que rodea a esa
+// emisión: la cola de pagos sin boleta, el registro de las emitidas (una sola por pago) y el envío al cliente.
+// Los pagos por Webpay quedan fuera: ya salen con comprobante propio.
+async function ensureBoletasTable(env) {
+  if (SCHEMA_READY.has("ensureBoletasTable")) return;
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS boletas (
+    id TEXT PRIMARY KEY,
+    case_id TEXT NOT NULL UNIQUE,
+    phone TEXT NOT NULL,
+    customer_name TEXT,
+    rut TEXT,
+    amount INTEGER NOT NULL,
+    service_month TEXT,
+    folio TEXT NOT NULL,
+    sent_to_customer_at TEXT,
+    send_error TEXT,
+    created_by TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  )`).run();
+  SCHEMA_READY.add("ensureBoletasTable");
+}
+
+function isBoletaEligibleCase(row) {
+  if (!row || row.status !== "approved") return false;
+  if (!Number.isFinite(Number(row.amount)) || Number(row.amount) <= 0) return false;
+  return !/webpay/i.test(String(row.decision_note || ""));
+}
+
+function boletaCustomerMessage(folio, amount, serviceMonth) {
+  const monto = Number(amount).toLocaleString("es-CL");
+  const mes = serviceMonth ? ` correspondiente a ${serviceMonth}` : "";
+  return `Te enviamos tu boleta electrónica N° ${folio} por $${monto}${mes}. ¡Gracias por tu pago! 🙌`;
+}
+
+async function pendingBoletas(env) {
+  await ensureBoletasTable(env);
+  await ensureWhatsAppAutomationTable(env);
+  const rows = await env.DB.prepare(`SELECT c.id, c.phone, c.customer_name, c.reported_name, c.amount, c.service_month, c.decision_note, c.status, c.updated_at
+    FROM whatsapp_automation_cases c LEFT JOIN boletas b ON b.case_id = c.id
+    WHERE c.status = 'approved' AND b.id IS NULL AND c.created_at >= datetime('now', '-120 days')
+    ORDER BY c.updated_at DESC LIMIT 200`).all();
+  const eligible = (rows.results || []).filter(isBoletaEligibleCase);
+  const stateRow = await env.DB.prepare("SELECT data FROM app_state WHERE id = 'main'").first().catch(() => null);
+  let records = [];
+  try { records = JSON.parse(stateRow?.data || "{}").billingRecords || []; } catch { records = []; }
+  return eligible.map((row) => {
+    const phone = normalizeWhatsAppPhone(row.phone);
+    const record = records.find((item) => normalizeWhatsAppPhone(item.phone) === phone && item.rut);
+    return {
+      caseId: row.id, phone, name: row.reported_name || row.customer_name || record?.customerName || null,
+      rut: record?.rut || null, amount: Number(row.amount), serviceMonth: row.service_month || null, confirmedAt: row.updated_at,
+    };
+  });
+}
+
+async function sendWhatsAppDocument(env, credentials, phone, bytes, filename, caption) {
+  const uploadForm = new FormData();
+  uploadForm.append("messaging_product", "whatsapp");
+  uploadForm.append("file", new Blob([bytes], { type: "application/pdf" }), filename);
+  uploadForm.append("type", "application/pdf");
+  const uploadResponse = await fetch(`https://graph.facebook.com/v25.0/${encodeURIComponent(credentials.phoneNumberId)}/media`, {
+    method: "POST", headers: { authorization: `Bearer ${credentials.accessToken}` }, body: uploadForm,
+  }).catch(() => null);
+  const uploadPayload = uploadResponse ? await uploadResponse.json().catch(() => ({})) : {};
+  if (!uploadResponse?.ok || !uploadPayload.id) return { ok: false, error: uploadPayload.error?.message || "No se pudo subir el PDF a WhatsApp." };
+  const metaResponse = await fetch(`https://graph.facebook.com/v25.0/${encodeURIComponent(credentials.phoneNumberId)}/messages`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${credentials.accessToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ messaging_product: "whatsapp", recipient_type: "individual", to: phone, type: "document", document: { id: uploadPayload.id, filename, caption } }),
+  });
+  const meta = await metaResponse.json().catch(() => ({}));
+  const messageId = meta.messages?.[0]?.id;
+  if (metaResponse.ok && messageId) {
+    await ensureWhatsAppInboxTable(env);
+    await env.DB.prepare(`INSERT OR IGNORE INTO whatsapp_inbox_messages
+      (message_id, phone, direction, message_type, message_text, created_at, raw_json)
+      VALUES (?, ?, 'outbound', 'document', ?, ?, ?)`)
+      .bind(messageId, phone, caption, new Date().toISOString(), JSON.stringify(meta)).run();
+  }
+  return { ok: metaResponse.ok && Boolean(messageId), messageId, error: meta.error?.message };
+}
+
 // Catálogo de planes por zona para solicitudes de contratación nueva. El bot NUNCA decide a qué
 // grupo pertenece un sector -- eso lo fija el cliente al escribirlo y Carlos al confirmar
 // factibilidad; el bot solo intenta reconocer nombres de sector ya conocidos (ver matchPlanGroup).
@@ -6793,6 +6877,44 @@ export default {
         .bind(status, String(body.note || "").trim().slice(0, 1000) || null, id).run();
       if (!result.meta?.changes) return Response.json({ ok: false, error: "Caso no encontrado." }, { status: 404 });
       return Response.json({ ok: true, id, status });
+    }
+
+    if (url.pathname === "/api/boletas/pending" && request.method === "GET") {
+      const session = await readSession(request, env.OPERATIONS_ADMIN_SECRET);
+      if (!session) return Response.json({ ok: false, error: "Sesion no autorizada." }, { status: 401 });
+      return Response.json({ ok: true, pending: await pendingBoletas(env) });
+    }
+
+    if (url.pathname === "/api/boletas/issued" && request.method === "POST") {
+      const session = await readSession(request, env.OPERATIONS_ADMIN_SECRET);
+      if (!session) return Response.json({ ok: false, error: "Sesion no autorizada." }, { status: 401 });
+      const body = await request.json().catch(() => ({}));
+      const caseId = String(body.caseId || "").trim();
+      const folio = String(body.folio || "").replace(/\D/g, "").slice(0, 12);
+      if (!caseId || !folio) return Response.json({ ok: false, error: "Falta el caso o el folio de la boleta." }, { status: 400 });
+      await ensureBoletasTable(env);
+      const pending = (await pendingBoletas(env)).find((item) => item.caseId === caseId);
+      if (!pending) return Response.json({ ok: false, error: "Ese pago no está pendiente de boleta (ya tiene una, es Webpay o no está confirmado)." }, { status: 409 });
+      const inserted = await env.DB.prepare(`INSERT OR IGNORE INTO boletas (id, case_id, phone, customer_name, rut, amount, service_month, folio, created_by)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .bind(crypto.randomUUID(), caseId, pending.phone, pending.name, pending.rut, pending.amount, pending.serviceMonth, folio, String(session?.user || session?.name || "panel")).run();
+      if (!inserted.meta?.changes) return Response.json({ ok: false, error: "Ese pago ya tiene boleta registrada." }, { status: 409 });
+      // Envío al cliente: PDF si lo subieron, si no solo el aviso con el folio. Un fallo de envío no deshace el registro.
+      let sent = { ok: false, error: "WhatsApp no conectado." };
+      const credentials = await getWhatsAppCredentials(env);
+      if (credentials.accessToken && credentials.phoneNumberId) {
+        const text = boletaCustomerMessage(folio, pending.amount, pending.serviceMonth);
+        const pdfBase64 = String(body.pdfBase64 || "").replace(/^data:application\/pdf;base64,/, "");
+        if (pdfBase64 && pdfBase64.length < 7_000_000) {
+          const bytes = Uint8Array.from(atob(pdfBase64), (char) => char.charCodeAt(0));
+          sent = await sendWhatsAppDocument(env, credentials, pending.phone, bytes, `boleta-${folio}.pdf`, text);
+        } else {
+          sent = await sendWhatsAppText(env, credentials, pending.phone, text);
+        }
+      }
+      await env.DB.prepare("UPDATE boletas SET sent_to_customer_at = ?, send_error = ? WHERE case_id = ?")
+        .bind(sent.ok ? new Date().toISOString() : null, sent.ok ? null : String(sent.error || "No se pudo enviar").slice(0, 300), caseId).run();
+      return Response.json({ ok: true, folio, sentToCustomer: Boolean(sent.ok), sendError: sent.ok ? null : sent.error || null });
     }
 
     if (url.pathname === "/api/whatsapp/reply" && request.method === "POST") {
