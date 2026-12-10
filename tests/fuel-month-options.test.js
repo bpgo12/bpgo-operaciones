@@ -17,7 +17,11 @@ assert(bundle.includes("_=o||g,y=h.find(e=>e.month===_)"), "Las métricas deben 
 
 // Caso real 2026-12-10: no se podía elegir diciembre (mes en curso, aún sin datos en la planilla): el efecto devolvía la selección
 // al último mes CON datos (noviembre). Solo debe revertirse si el mes elegido no está entre las opciones del selector.
-assert(bundle.includes("o&&h.length&&!M.includes(o)&&s(g)"), "Un mes sin datos pero presente en el selector no debe revertirse al último mes con datos.");
+assert(bundle.includes("o&&!M.includes(o)&&s(curMonthKey)"), "Un mes sin datos pero presente en el selector no debe revertirse al último mes con datos.");
 assert(!bundle.includes("!h.some(e=>e.month===o)&&s(g)"), "No debe compararse la selección contra los meses con datos.");
+// Pedido de Carlos 2026-12-10: el panel siempre abre en el mes en curso (no en el último mes con datos).
+assert(bundle.includes("if(!o){s(curMonthKey);return}"), "Al abrir, el selector debe quedar en el mes en curso.");
+assert(bundle.includes("_=o||curMonthKey,"), "El mes mostrado por defecto debe ser el mes en curso.");
+assert(!bundle.includes("if(!o&&g){s(g);return}"), "No debe volver a abrir en el último mes con datos.");
 
 console.log("fuel month options tests: ok");
