@@ -61,43 +61,86 @@
     }, true);
   }
 
+  // Guardados en curso: mientras haya uno, no se aplican datos nuevos (el cambio local aún no llega a D1 y se perdería).
+  var writesInFlight = 0;
+
   window.fetch = async function synchronizedFetch(input, init) {
     var url = typeof input === "string" ? input : input && input.url;
     var method = String((init && init.method) || (input && input.method) || "GET").toUpperCase();
-    var response = await nativeFetch(input, init);
-    if (!url || !url.includes(STATE_PATH)) return response;
-    if (response.status === 401) {
-      expireSession();
+    var isStateWrite = Boolean(url && url.includes(STATE_PATH) && method === "PUT");
+    if (isStateWrite) writesInFlight += 1;
+    try {
+      var response = await nativeFetch(input, init);
+      if (!url || !url.includes(STATE_PATH)) return response;
+      if (response.status === 401) {
+        expireSession();
+        return response;
+      }
+      var payload = await response.clone().json().catch(function () { return {}; });
+      if (response.ok && payload.updatedAt) {
+        remember(payload.updatedAt);
+        if (method === "PUT") showSaved();
+      } else if (!response.ok && method === "PUT") {
+        showBanner("Cloudflare no pudo guardar el cambio. Inténtalo nuevamente.", "Cerrar", function () {
+          if (banner) banner.remove();
+        }, true);
+      }
       return response;
+    } finally {
+      if (isStateWrite) writesInFlight -= 1;
     }
-    var payload = await response.clone().json().catch(function () { return {}; });
-    if (response.ok && payload.updatedAt) {
-      remember(payload.updatedAt);
-      if (method === "PUT") showSaved();
-    } else if (!response.ok && method === "PUT") {
-      showBanner("Cloudflare no pudo guardar el cambio. Inténtalo nuevamente.", "Cerrar", function () {
-        if (banner) banner.remove();
-      }, true);
-    }
-    return response;
   };
+
+  // Si la persona está escribiendo en un campo, se espera a que termine (se reintenta a los 20 s).
+  function isTyping() {
+    var active = document.activeElement;
+    if (!active) return false;
+    var tag = String(active.tagName || "").toUpperCase();
+    if (tag === "TEXTAREA" || active.isContentEditable) return true;
+    if (tag !== "INPUT") return false;
+    return !/^(checkbox|radio|button|submit|range|color|file)$/i.test(active.type || "text");
+  }
+
+  function showUpdated() {
+    ensureStyles();
+    var notice = document.createElement("div");
+    notice.className = "shared-state-saved";
+    notice.textContent = "Datos actualizados";
+    document.body.appendChild(notice);
+    window.setTimeout(function () { notice.remove(); }, 2000);
+  }
 
   async function checkForUpdates() {
     if (checking || !localStorage.getItem("bpgo-operaciones-session")) return;
     checking = true;
     try {
       var previous = knownVersion();
-      var response = await window.fetch(STATE_PATH + "?sync-check=" + Date.now(), { cache: "no-store", credentials: "same-origin" });
+      // fetch original (no el envuelto): el envoltorio marca la versión como vista al leerla, y si la actualización se
+      // pospone (guardando o escribiendo) el reintento ya no vería ningún cambio.
+      var response = await nativeFetch(STATE_PATH + "?sync-check=" + Date.now(), { cache: "no-store", credentials: "same-origin" });
+      if (response.status === 401) { expireSession(); return; }
       if (!response.ok) return;
       var payload = await response.clone().json().catch(function () { return {}; });
       var remote = timestamp(payload.updatedAt);
       if (!previous) {
         remember(payload.updatedAt);
       } else if (remote > previous) {
+        // Cambios hechos por otro computador, por el bot o por una automatización: se aplican en el lugar, sin recargar
+        // la página y sin mover al usuario de la pantalla donde está. Si ahora no se puede (guardando o escribiendo), se
+        // reintenta en el próximo ciclo sin marcar la versión como vista.
+        if (writesInFlight > 0 || isTyping()) return;
+        var applied = false;
+        if (typeof window.__bpgoHotRefresh === "function" && payload.data) {
+          try { applied = window.__bpgoHotRefresh(payload.data) === true; } catch (error) { applied = false; }
+        }
         remember(payload.updatedAt);
-        if (document.hidden) {
+        if (applied) {
+          if (banner) { banner.remove(); banner = null; }
+          showUpdated();
+        } else if (document.hidden) {
           window.location.reload();
         } else {
+          // Respaldo: pantallas sin refresco en caliente (p. ej. la agenda pública) conservan el aviso manual.
           showBanner("Hay cambios nuevos realizados desde otro computador.", "Actualizar", function () {
             window.location.reload();
           }, false);
