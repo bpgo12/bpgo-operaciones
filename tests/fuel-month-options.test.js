@@ -13,7 +13,7 @@ assert(bundle.includes("t.add(`${String(n.getMonth()+1).padStart(2,`0`)}-${n.get
 assert(!bundle.includes("t.add(`${n.getFullYear()}-${String(n.getMonth()+1)"), "No debe quedar el formato AAAA-MM en el selector.");
 assert(bundle.includes("e.getFullYear()+2,11,1"), "El selector debe generar meses futuros dinámicamente.");
 assert(bundle.includes("M.map(e=>(0,Q.jsx)(`option`,{value:e,children:I6(e)},e))"), "Las opciones deben pertenecer al selector React real.");
-assert(bundle.includes("_=o||g,y=h.find(e=>e.month===_)"), "Las métricas deben depender del mes seleccionado.");
+assert(bundle.includes("_=o||curMonthKey,y=h.find(e=>e.month===_)"), "Las métricas deben depender del mes seleccionado.");
 
 // Caso real 2026-12-10: no se podía elegir diciembre (mes en curso, aún sin datos en la planilla): el efecto devolvía la selección
 // al último mes CON datos (noviembre). Solo debe revertirse si el mes elegido no está entre las opciones del selector.
