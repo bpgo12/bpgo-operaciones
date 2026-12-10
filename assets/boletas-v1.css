@@ -1,0 +1,28 @@
+#boletas-overlay{position:fixed;top:0;right:0;bottom:0;background:#f4f7f6;z-index:40;overflow:auto}
+#boletas-overlay[hidden]{display:none}
+.boletas-page{max-width:960px;margin:0 auto;padding:32px 28px 60px}
+.boletas-header{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:22px}
+.boletas-header .eyebrow{margin:0 0 4px;font-size:12px;font-weight:800;letter-spacing:.04em;text-transform:uppercase;color:#0b8c75}
+.boletas-header h1{margin:0 0 6px;font-size:28px}
+.boletas-header p{margin:0;color:#536965;max-width:600px}
+.boletas-header-actions{display:flex;gap:8px;flex-shrink:0}
+.boletas-header-actions a.btn{text-decoration:none}
+.boletas-section{margin:26px 0 12px;font-size:18px}
+.boletas-badge{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;margin-left:8px;border-radius:999px;background:#d3372f;color:#fff;font-size:11px;font-weight:800}
+.boletas-card{background:#fff;border:1px solid #dbe5e2;border-radius:12px;padding:16px 18px;margin-bottom:12px}
+.boletas-card header{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}
+.boletas-card header strong{display:block;font-size:16px}
+.boletas-card header small{display:block;color:#536965;margin-top:3px}
+.boletas-amount{font-size:20px;font-weight:800;color:#0b766d}
+.boletas-copy{display:flex;gap:8px;margin-top:12px}
+.boletas-register{display:flex;flex-wrap:wrap;align-items:flex-end;gap:12px;margin-top:12px;padding-top:12px;border-top:1px solid #edf2f1}
+.boletas-register label{display:flex;flex-direction:column;gap:4px;font-size:12px;font-weight:700;color:#294842}
+.boletas-register input[type=text]{min-width:190px;padding:8px 10px;border:1px solid #c9d6d3;border-radius:8px;font:inherit}
+.boletas-missing{color:#b45309;font-style:normal;font-weight:700}
+.boletas-ok{color:#087f5b;font-weight:800;font-size:13px}
+.boletas-warn{color:#b45309;font-weight:800;font-size:13px;max-width:320px;text-align:right}
+@media(max-width:760px){
+  #boletas-overlay{left:0!important}
+  .boletas-page{padding:20px 16px 40px}
+  .boletas-header{flex-direction:column}
+}

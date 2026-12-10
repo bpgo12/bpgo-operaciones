@@ -1451,6 +1451,32 @@ function boletaCustomerMessage(folio, amount, serviceMonth) {
   return `Te enviamos tu boleta electrónica N° ${folio} por $${monto}${mes}. ¡Gracias por tu pago! 🙌`;
 }
 
+// Envía la boleta al chat del cliente: PDF si lo adjuntaron, si no el aviso con el folio. Nunca lanza: devuelve { ok, error }.
+async function sendBoletaToCustomer(env, { phone, folio, amount, serviceMonth, pdfBase64 }) {
+  try {
+    const credentials = await getWhatsAppCredentials(env);
+    if (!credentials.accessToken || !credentials.phoneNumberId) return { ok: false, error: "WhatsApp no está conectado." };
+    const text = boletaCustomerMessage(folio, amount, serviceMonth);
+    const cleanPdf = String(pdfBase64 || "").replace(/^data:application\/pdf;base64,/, "");
+    if (cleanPdf) {
+      const bytes = Uint8Array.from(atob(cleanPdf), (char) => char.charCodeAt(0));
+      return await sendWhatsAppDocument(env, credentials, phone, bytes, `boleta-${folio}.pdf`, text);
+    }
+    return await sendWhatsAppText(env, credentials, phone, text);
+  } catch (error) {
+    return { ok: false, error: String(error?.message || error) };
+  }
+}
+
+// El PDF llega en base64 desde el panel: debe empezar como un PDF real y no pasar de ~5 MB.
+function boletaPdfProblem(pdfBase64) {
+  const clean = String(pdfBase64 || "").replace(/^data:application\/pdf;base64,/, "");
+  if (!clean) return null;
+  if (clean.length > 7_000_000) return "El PDF pesa demasiado (máximo 5 MB).";
+  if (!clean.startsWith("JVBER")) return "El archivo adjunto no es un PDF.";
+  return null;
+}
+
 async function pendingBoletas(env) {
   await ensureBoletasTable(env);
   await ensureWhatsAppAutomationTable(env);
@@ -6895,26 +6921,42 @@ export default {
       await ensureBoletasTable(env);
       const pending = (await pendingBoletas(env)).find((item) => item.caseId === caseId);
       if (!pending) return Response.json({ ok: false, error: "Ese pago no está pendiente de boleta (ya tiene una, es Webpay o no está confirmado)." }, { status: 409 });
+      const pdfProblem = boletaPdfProblem(body.pdfBase64);
+      if (pdfProblem) return Response.json({ ok: false, error: pdfProblem }, { status: 400 });
       const inserted = await env.DB.prepare(`INSERT OR IGNORE INTO boletas (id, case_id, phone, customer_name, rut, amount, service_month, folio, created_by)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .bind(crypto.randomUUID(), caseId, pending.phone, pending.name, pending.rut, pending.amount, pending.serviceMonth, folio, String(session?.user || session?.name || "panel")).run();
       if (!inserted.meta?.changes) return Response.json({ ok: false, error: "Ese pago ya tiene boleta registrada." }, { status: 409 });
       // Envío al cliente: PDF si lo subieron, si no solo el aviso con el folio. Un fallo de envío no deshace el registro.
-      let sent = { ok: false, error: "WhatsApp no conectado." };
-      const credentials = await getWhatsAppCredentials(env);
-      if (credentials.accessToken && credentials.phoneNumberId) {
-        const text = boletaCustomerMessage(folio, pending.amount, pending.serviceMonth);
-        const pdfBase64 = String(body.pdfBase64 || "").replace(/^data:application\/pdf;base64,/, "");
-        if (pdfBase64 && pdfBase64.length < 7_000_000) {
-          const bytes = Uint8Array.from(atob(pdfBase64), (char) => char.charCodeAt(0));
-          sent = await sendWhatsAppDocument(env, credentials, pending.phone, bytes, `boleta-${folio}.pdf`, text);
-        } else {
-          sent = await sendWhatsAppText(env, credentials, pending.phone, text);
-        }
-      }
+      const sent = await sendBoletaToCustomer(env, { phone: pending.phone, folio, amount: pending.amount, serviceMonth: pending.serviceMonth, pdfBase64: body.pdfBase64 });
       await env.DB.prepare("UPDATE boletas SET sent_to_customer_at = ?, send_error = ? WHERE case_id = ?")
         .bind(sent.ok ? new Date().toISOString() : null, sent.ok ? null : String(sent.error || "No se pudo enviar").slice(0, 300), caseId).run();
       return Response.json({ ok: true, folio, sentToCustomer: Boolean(sent.ok), sendError: sent.ok ? null : sent.error || null });
+    }
+
+    if (url.pathname === "/api/boletas/issued" && request.method === "GET") {
+      const session = await readSession(request, env.OPERATIONS_ADMIN_SECRET);
+      if (!session) return Response.json({ ok: false, error: "Sesion no autorizada." }, { status: 401 });
+      await ensureBoletasTable(env);
+      const rows = await env.DB.prepare(`SELECT case_id, phone, customer_name, rut, amount, service_month, folio, sent_to_customer_at, send_error, created_at
+        FROM boletas ORDER BY created_at DESC LIMIT 100`).all();
+      return Response.json({ ok: true, issued: rows.results || [] });
+    }
+
+    if (url.pathname === "/api/boletas/resend" && request.method === "POST") {
+      const session = await readSession(request, env.OPERATIONS_ADMIN_SECRET);
+      if (!session) return Response.json({ ok: false, error: "Sesion no autorizada." }, { status: 401 });
+      const body = await request.json().catch(() => ({}));
+      const caseId = String(body.caseId || "").trim();
+      await ensureBoletasTable(env);
+      const row = await env.DB.prepare("SELECT case_id, phone, amount, service_month, folio FROM boletas WHERE case_id = ?").bind(caseId).first();
+      if (!row) return Response.json({ ok: false, error: "No encontré esa boleta." }, { status: 404 });
+      const pdfProblem = boletaPdfProblem(body.pdfBase64);
+      if (pdfProblem) return Response.json({ ok: false, error: pdfProblem }, { status: 400 });
+      const sent = await sendBoletaToCustomer(env, { phone: row.phone, folio: row.folio, amount: row.amount, serviceMonth: row.service_month, pdfBase64: body.pdfBase64 });
+      await env.DB.prepare("UPDATE boletas SET sent_to_customer_at = ?, send_error = ? WHERE case_id = ?")
+        .bind(sent.ok ? new Date().toISOString() : null, sent.ok ? null : String(sent.error || "No se pudo enviar").slice(0, 300), caseId).run();
+      return Response.json({ ok: true, sentToCustomer: Boolean(sent.ok), sendError: sent.ok ? null : sent.error || null });
     }
 
     if (url.pathname === "/api/whatsapp/reply" && request.method === "POST") {

@@ -47,4 +47,15 @@ assert.match(worker, /url\.pathname === "\/api\/boletas\/issued"[\s\S]{0,200}rea
 assert.match(worker, /INSERT OR IGNORE INTO boletas/);
 assert.ok(!/env\.SII_\w*(PASS|CLAVE|RUT)/i.test(worker), "el Worker no debe leer credenciales del SII");
 
+// Pantalla del panel: cargada desde index.html, confirma antes de registrar/enviar y no maneja credenciales del SII.
+const html = fs.readFileSync(path.join(__dirname, "..", "index.html"), "utf8");
+const panel = fs.readFileSync(path.join(__dirname, "..", "assets", "boletas-v1.js"), "utf8");
+assert.match(html, /assets\/boletas-v1\.js/);
+assert.match(html, /assets\/boletas-v1\.css/);
+assert.match(panel, /window\.confirm\(message\)/, "debe pedir confirmación antes de registrar y enviar");
+assert.ok(!/type=[\"']?password/i.test(panel), "el panel no debe tener campos de contraseña");
+assert.match(panel, /\/api\/boletas\/pending/);
+assert.match(panel, /\/api\/boletas\/issued/);
+assert.match(panel, /\/api\/boletas\/resend/);
+
 console.log("boletas.test.js OK");
