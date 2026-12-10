@@ -131,9 +131,13 @@
     }
   }
 
+  const OVERLAY_KEY = "bpgo-operaciones-overlay";
+  let restored = false;
+
   function deactivate() {
     if (!active) return;
     active = false;
+    try { if (sessionStorage.getItem(OVERLAY_KEY) === "bot-incidents") sessionStorage.removeItem(OVERLAY_KEY); } catch (error) { /* sin almacenamiento */ }
     setActiveNav(false);
     const root = document.getElementById("bot-incidents-overlay");
     if (root) root.hidden = true;
@@ -141,6 +145,7 @@
 
   function activate() {
     active = true;
+    try { sessionStorage.setItem(OVERLAY_KEY, "bot-incidents"); } catch (error) { /* sin almacenamiento */ }
     setActiveNav(true);
     const root = overlayRoot();
     if (!root) return;
@@ -275,8 +280,15 @@
   window.addEventListener("resize", positionOverlay);
 
   function refresh() {
-    ensureButton();
+    const button = ensureButton();
     ensureHomeCard();
+    // Al actualizar la página, si esta pantalla estaba abierta, se vuelve a abrir (una sola vez).
+    if (!restored && button) {
+      restored = true;
+      let saved = null;
+      try { saved = sessionStorage.getItem(OVERLAY_KEY); } catch (error) { saved = null; }
+      if (saved === "bot-incidents") activate();
+    }
     if (active) {
       const root = document.getElementById("bot-incidents-overlay");
       if (!root || root.hidden) activate();
