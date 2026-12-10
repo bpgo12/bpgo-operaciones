@@ -1445,9 +1445,48 @@ function isBoletaEligibleCase(row) {
   return !/webpay/i.test(String(row.decision_note || ""));
 }
 
+// En los casos de pago, "service_month" guarda a veces la fecha del comprobante ("02/10/2026"), no un mes: solo se
+// nombra el mes cuando de verdad es un nombre de mes; la fecha se muestra aparte en el panel.
+function boletaMonthName(value) {
+  const normalized = String(value || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  return ["enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto", "septiembre", "octubre", "noviembre", "diciembre"]
+    .find((month) => new RegExp(`\\b${month}\\b`).test(normalized)) || null;
+}
+
+function boletaReceiptDate(value) {
+  const parsed = parseReceiptDate(value);
+  return parsed ? `${String(parsed.day).padStart(2, "0")}/${String(parsed.month).padStart(2, "0")}/${parsed.year}` : null;
+}
+
+function formatBoletaRut(raw) {
+  const clean = String(raw || "").replace(/[^0-9kK]/g, "").toUpperCase();
+  return clean.length >= 2 ? `${clean.slice(0, -1)}-${clean.slice(-1)}` : null;
+}
+
+// RUT del titular a partir de las filas de la planilla: por teléfono, y si no, por nombre. Solo si no hay duda (un único RUT posible).
+function boletaRutFor(list, phone, name) {
+  const unique = (rows) => {
+    const ruts = new Set(rows.filter((item) => item.rut).map((item) => item.rut));
+    return ruts.size === 1 ? formatBoletaRut([...ruts][0]) : null;
+  };
+  const byPhone = unique(list.filter((item) => item.phone && item.phone === phone));
+  if (byPhone) return byPhone;
+  const tokens = nameTokens(String(name || "").replace(/\d/g, " "));
+  return tokens.length >= 2 ? unique(list.filter((item) => nameMatchesRow(tokens, item.tokens))) : null;
+}
+
+let BOLETA_SHEET_CACHE = { at: 0, list: [] };
+async function boletaSheetRows(env) {
+  if (Date.now() - BOLETA_SHEET_CACHE.at < 10 * 60 * 1000) return BOLETA_SHEET_CACHE.list;
+  const fresh = await fetchFreshBillingSource(env).catch(() => null);
+  const sheet = fresh ? receiptSheetRows(fresh.rows) : { ok: false, list: [] };
+  if (sheet.ok) BOLETA_SHEET_CACHE = { at: Date.now(), list: sheet.list };
+  return BOLETA_SHEET_CACHE.list;
+}
+
 function boletaCustomerMessage(folio, amount, serviceMonth) {
   const monto = Number(amount).toLocaleString("es-CL");
-  const mes = serviceMonth ? ` correspondiente a ${serviceMonth}` : "";
+  const mes = boletaMonthName(serviceMonth) ? ` correspondiente a ${boletaMonthName(serviceMonth)}` : "";
   return `Te enviamos tu boleta electrónica N° ${folio} por $${monto}${mes}. ¡Gracias por tu pago! 🙌`;
 }
 
@@ -1488,12 +1527,16 @@ async function pendingBoletas(env) {
   const stateRow = await env.DB.prepare("SELECT data FROM app_state WHERE id = 'main'").first().catch(() => null);
   let records = [];
   try { records = JSON.parse(stateRow?.data || "{}").billingRecords || []; } catch { records = []; }
+  const sheetRows = eligible.length ? await boletaSheetRows(env).catch(() => []) : [];
   return eligible.map((row) => {
     const phone = normalizeWhatsAppPhone(row.phone);
     const record = records.find((item) => normalizeWhatsAppPhone(item.phone) === phone && item.rut);
+    const name = row.reported_name || row.customer_name || record?.customerName || null;
     return {
-      caseId: row.id, phone, name: row.reported_name || row.customer_name || record?.customerName || null,
-      rut: record?.rut || null, amount: Number(row.amount), serviceMonth: row.service_month || null, confirmedAt: row.updated_at,
+      caseId: row.id, phone, name,
+      rut: formatBoletaRut(record?.rut) || boletaRutFor(sheetRows, phone, name),
+      amount: Number(row.amount), serviceMonth: boletaMonthName(row.service_month), receiptDate: boletaReceiptDate(row.service_month),
+      confirmedAt: row.updated_at,
     };
   });
 }

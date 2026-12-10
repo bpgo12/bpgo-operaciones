@@ -77,6 +77,9 @@
     const root = document.getElementById("boletas-overlay");
     const sidebar = document.querySelector(".sidebar");
     if (root && sidebar) root.style.left = sidebar.getBoundingClientRect().width + "px";
+    // La barra superior de la app (#bpgo-os-commandbar) es fija y quedaba por encima, tapando el encabezado de la página.
+    const bar = document.getElementById("bpgo-os-commandbar");
+    if (root) root.style.top = bar ? Math.max(0, Math.round(bar.getBoundingClientRect().bottom)) + "px" : "0";
   }
 
   function setActiveNav(isActive) {
@@ -108,15 +111,10 @@
   function updateBadge(count) {
     const btn = sidebarNav() && sidebarNav().querySelector("[data-boletas-nav]");
     if (!btn) return;
-    let badge = btn.querySelector("[data-boletas-badge]");
-    if (!count) { if (badge) badge.remove(); return; }
-    if (!badge) {
-      badge = document.createElement("span");
-      badge.dataset.boletasBadge = "true";
-      badge.className = "boletas-badge";
-      btn.appendChild(badge);
-    }
-    badge.textContent = String(count);
+    // El contador se dibuja con CSS (::after): si fuera un elemento dentro del botón, su número se pegaba al título
+    // de la barra superior de la app, que copia el texto del botón activo ("Boletas3").
+    if (count) btn.dataset.boletasCount = String(count);
+    else delete btn.dataset.boletasCount;
   }
 
   function setStatus(message, kind) {
@@ -128,10 +126,10 @@
 
   function pendingCard(item) {
     const who = escapeHtml(item.name || "Titular sin identificar");
-    const rut = item.rut ? escapeHtml(item.rut) : '<em class="boletas-missing">RUT no encontrado en la planilla</em>';
-    const detail = [escapeHtml(money(item.amount)), item.serviceMonth ? escapeHtml(item.serviceMonth) : null, "+" + escapeHtml(item.phone)].filter(Boolean).join(" · ");
+    const rut = item.rut ? "RUT " + escapeHtml(item.rut) : '<em class="boletas-missing">RUT no encontrado en la planilla</em>';
+    const detail = [item.receiptDate ? "Comprobante del " + escapeHtml(item.receiptDate) : null, item.serviceMonth ? escapeHtml(item.serviceMonth) : null, "+" + escapeHtml(item.phone)].filter(Boolean).join(" · ");
     return '<article class="boletas-card" data-case-id="' + escapeHtml(item.caseId) + '" data-name="' + who + '" data-phone="' + escapeHtml(item.phone) + '" data-amount="' + escapeHtml(item.amount) + '">'
-      + '<header><div><strong>' + who + '</strong><small>RUT ' + rut + '</small><small>' + detail + '</small></div><span class="boletas-amount">' + escapeHtml(money(item.amount)) + '</span></header>'
+      + '<header><div><strong>' + who + '</strong><small>' + rut + '</small><small>' + detail + '</small></div><span class="boletas-amount">' + escapeHtml(money(item.amount)) + '</span></header>'
       + '<div class="boletas-copy"><button type="button" class="btn secondary small" data-boletas-copy="' + escapeHtml(item.rut || "") + '"' + (item.rut ? "" : " disabled") + '>Copiar RUT</button>'
       + '<button type="button" class="btn secondary small" data-boletas-copy="' + escapeHtml(item.amount) + '">Copiar monto</button></div>'
       + '<div class="boletas-register"><label>N° de folio<input type="text" inputmode="numeric" data-boletas-folio placeholder="Folio de la boleta emitida" /></label>'

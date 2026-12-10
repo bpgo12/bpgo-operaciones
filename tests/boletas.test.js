@@ -21,8 +21,22 @@ function functionSource(name) {
 
 const sandbox = {};
 vm.createContext(sandbox);
-vm.runInContext(`${functionSource("isBoletaEligibleCase")}\n${functionSource("boletaCustomerMessage")}`, sandbox);
-const { isBoletaEligibleCase, boletaCustomerMessage } = sandbox;
+vm.runInContext(["isBoletaEligibleCase", "boletaMonthName", "formatBoletaRut", "boletaCustomerMessage"].map(functionSource).join("\n"), sandbox);
+const { isBoletaEligibleCase, boletaCustomerMessage, boletaMonthName, formatBoletaRut } = sandbox;
+
+// El campo service_month de los casos guarda a veces la fecha del comprobante: no es un mes y no se nombra como tal.
+assert.equal(boletaMonthName("diciembre"), "diciembre");
+assert.equal(boletaMonthName("Pago de Septiembre 2026"), "septiembre");
+assert.equal(boletaMonthName("02/10/2026"), null);
+assert.equal(boletaMonthName("2026-09-21T20:44:00"), null);
+assert.equal(boletaMonthName(null), null);
+assert.doesNotMatch(boletaCustomerMessage("55", 25000, "02/10/2026"), /correspondiente|2026/);
+
+// RUT para copiar al SII: sin puntos, con guion.
+assert.equal(formatBoletaRut("11.111.111-1"), "11111111-1");
+assert.equal(formatBoletaRut("22222222k"), "22222222-K");
+assert.equal(formatBoletaRut(""), null);
+assert.equal(formatBoletaRut(null), null);
 
 // Solo pagos confirmados por una persona, con monto, y que no sean Webpay.
 assert.equal(isBoletaEligibleCase({ status: "approved", amount: 18000, decision_note: "Pago confirmado y aplicado a facturación vía botón de WhatsApp." }), true);
@@ -57,5 +71,12 @@ assert.ok(!/type=[\"']?password/i.test(panel), "el panel no debe tener campos de
 assert.match(panel, /\/api\/boletas\/pending/);
 assert.match(panel, /\/api\/boletas\/issued/);
 assert.match(panel, /\/api\/boletas\/resend/);
+
+// Pantalla (caso real 2026-12-10): la barra superior fija tapaba el encabezado, el contador se pegaba al título ("Boletas3") y salía "RUT RUT".
+assert.match(panel, /getElementById\("bpgo-os-commandbar"\)/, "el panel debe empezar debajo de la barra superior de la app");
+assert.match(panel, /dataset\.boletasCount/, "el contador va en un atributo, no dentro del texto del botón");
+assert.ok(!/createElement\("span"\)[\s\S]{0,80}boletasBadge/.test(panel), "no debe haber un elemento contador dentro del botón");
+assert.ok(!/RUT <\/small>|RUT ' \+ rut|<small>RUT '/.test(panel), "no debe repetir el prefijo RUT");
+assert.match(fs.readFileSync(path.join(__dirname, "..", "assets", "boletas-v1.css"), "utf8"), /\[data-boletas-count\]::after/);
 
 console.log("boletas.test.js OK");
