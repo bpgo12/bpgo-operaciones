@@ -15,4 +15,9 @@ assert(bundle.includes("e.getFullYear()+2,11,1"), "El selector debe generar mese
 assert(bundle.includes("M.map(e=>(0,Q.jsx)(`option`,{value:e,children:I6(e)},e))"), "Las opciones deben pertenecer al selector React real.");
 assert(bundle.includes("_=o||g,y=h.find(e=>e.month===_)"), "Las métricas deben depender del mes seleccionado.");
 
+// Caso real 2026-12-10: no se podía elegir diciembre (mes en curso, aún sin datos en la planilla): el efecto devolvía la selección
+// al último mes CON datos (noviembre). Solo debe revertirse si el mes elegido no está entre las opciones del selector.
+assert(bundle.includes("o&&h.length&&!M.includes(o)&&s(g)"), "Un mes sin datos pero presente en el selector no debe revertirse al último mes con datos.");
+assert(!bundle.includes("!h.some(e=>e.month===o)&&s(g)"), "No debe compararse la selección contra los meses con datos.");
+
 console.log("fuel month options tests: ok");
