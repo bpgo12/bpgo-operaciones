@@ -103,4 +103,11 @@ assert.ok(!/Boleta N° " \+ data\.folio \+ " registrada y enviada al cliente por
 assert.match(worker, /customerWindowOpen\(env, phone\)/);
 assert.match(worker, /boleta_emitida_bpgo/);
 
+// Segunda plantilla (PDF adjunto fuera de las 24 h, caso 2026-12-10: la boleta N° 16 llegó solo como aviso).
+assert.match(worker, /boleta_adjunta_bpgo/);
+assert.match(worker, /format: "DOCUMENT"/);
+assert.match(panel, /template-document/);
+assert.match(panel, /documentStatus/);
+assert.match(panel, /plantilla con PDF/);
+
 console.log("boletas.test.js OK");

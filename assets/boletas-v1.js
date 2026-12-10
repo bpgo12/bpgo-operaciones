@@ -145,6 +145,7 @@
   // WhatsApp acepta el envío al instante pero la entrega se confirma después: "enviada" no es "entregada".
   function describeSend(data) {
     if (!data.sentToCustomer) return { text: "no se pudo enviar por WhatsApp: " + (data.sendError || "error desconocido") + ".", kind: "error" };
+    if (data.via === "template-document") return { text: "enviada con la plantilla de WhatsApp y el PDF adjunto. Confirmando entrega…", kind: "pending" };
     if (data.via === "template") return { text: "enviada con la plantilla de WhatsApp" + (data.pdfSkipped ? " (fuera de las 24 h no se puede adjuntar el PDF: solo llega el aviso con folio y monto)" : "") + ". Confirmando entrega…", kind: "pending" };
     return { text: "enviada por WhatsApp. Confirmando entrega…", kind: "pending" };
   }
@@ -167,7 +168,7 @@
   function issuedCard(item) {
     const who = escapeHtml(item.customer_name || "Titular sin identificar");
     const status = String(item.delivery_status || "").toLowerCase();
-    const viaTemplate = item.sent_via === "template" ? " (plantilla, sin PDF)" : "";
+    const viaTemplate = item.sent_via === "template" ? " (plantilla, sin PDF)" : item.sent_via === "template-document" ? " (plantilla con PDF)" : "";
     let state;
     let needsResend = false;
     if (!item.sent_to_customer_at) {
@@ -187,16 +188,27 @@
 
   // Fuera de las 24 h WhatsApp solo entrega plantillas aprobadas por Meta: este aviso muestra su estado y permite enviarla a aprobación.
   function templateBanner(info) {
-    if (!info || info.status === "APPROVED") return "";
-    const messages = {
+    if (!info) return "";
+    const textOk = info.status === "APPROVED";
+    const docOk = info.documentStatus === "APPROVED";
+    if (textOk && docOk) return "";
+    const base = {
       NOT_FOUND: "Falta la plantilla de WhatsApp para boletas. Sin ella, las boletas de clientes que no escribieron en las últimas 24 h no se pueden enviar.",
       PENDING: "La plantilla de WhatsApp para boletas está pendiente de aprobación de Meta (suele tardar minutos u horas).",
       REJECTED: "Meta rechazó la plantilla de WhatsApp para boletas.",
       ERROR: "No se pudo enviar la plantilla a Meta.",
       UNAVAILABLE: "WhatsApp no está conectado: no se pudo revisar la plantilla.",
     };
-    const button = info.status === "NOT_FOUND" || info.status === "ERROR" ? '<button type="button" class="btn small" data-boletas-template-create>Enviar plantilla a aprobación de Meta</button>' : "";
-    return '<div class="boletas-template"><div><strong>Plantilla de WhatsApp</strong><p>' + escapeHtml(messages[info.status] || ("Estado: " + info.status)) + '</p><small>Texto: ' + escapeHtml(info.text || "") + "</small></div>" + button + "</div>";
+    const docMessages = {
+      NOT_FOUND: "Falta la plantilla con el PDF adjunto. Sin ella, a los clientes que no escribieron en las últimas 24 h solo les llega el aviso con folio y monto, no la boleta.",
+      PENDING: "La plantilla con el PDF adjunto está pendiente de aprobación de Meta. Mientras tanto, fuera de las 24 h solo llega el aviso con folio y monto.",
+      REJECTED: "Meta rechazó la plantilla con el PDF adjunto: fuera de las 24 h solo llega el aviso con folio y monto.",
+      ERROR: "No se pudo enviar a Meta la plantilla con el PDF adjunto.",
+    };
+    const message = !textOk ? (base[info.status] || ("Estado: " + info.status)) : (docMessages[info.documentStatus] || ("Estado de la plantilla con PDF: " + info.documentStatus));
+    const missing = info.status === "NOT_FOUND" || info.status === "ERROR" || (textOk && (info.documentStatus === "NOT_FOUND" || info.documentStatus === "ERROR"));
+    const button = missing ? '<button type="button" class="btn small" data-boletas-template-create>Enviar plantilla a aprobación de Meta</button>' : "";
+    return '<div class="boletas-template"><div><strong>Plantilla de WhatsApp</strong><p>' + escapeHtml(message) + '</p><small>Texto: ' + escapeHtml(info.text || "") + "</small></div>" + button + "</div>";
   }
 
   // keepStatus: recargar las listas sin borrar el mensaje de resultado que se acaba de mostrar.

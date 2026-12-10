@@ -47,7 +47,7 @@ async function sessionToken() {
   DB.raw.prepare("INSERT INTO app_state (id, data, updated_at) VALUES ('main', ?, '2026-12-01 10:00:00')").run(JSON.stringify({
     billingRecords: [{ phone: "56911111111", rut: "11.111.111-1", customerName: "Cliente Uno" }],
   }));
-  const env = { DB, OPERATIONS_ADMIN_SECRET: SECRET, WHATSAPP_ACCESS_TOKEN: "token", WHATSAPP_PHONE_NUMBER_ID: "123", WHATSAPP_WABA_ID: "999", BILLING_SHEETS_SYNC_URL: "https://sheet.test/sync" };
+  const env = { DB, OPERATIONS_ADMIN_SECRET: SECRET, WHATSAPP_ACCESS_TOKEN: "token", WHATSAPP_PHONE_NUMBER_ID: "123", WHATSAPP_WABA_ID: "999", META_APP_ID: "555", BILLING_SHEETS_SYNC_URL: "https://sheet.test/sync" };
   // Planilla simulada: el RUT del cliente 4 solo está ahí (no en los registros de cobranza).
   const monthName = new Date().toLocaleString("es-CL", { month: "long", timeZone: "America/Santiago" }).toLowerCase();
   const sheetRows = [
@@ -79,13 +79,17 @@ async function sessionToken() {
   // WhatsApp simulado.
   const graphCalls = [];
   let failMessages = false;
-  let templateState = "NOT_FOUND";
+  const templateStates = { boleta_emitida_bpgo: "NOT_FOUND", boleta_adjunta_bpgo: "NOT_FOUND" };
+  const uploadCalls = [];
   const templateCreates = [];
   global.fetch = async (url, init) => {
     if (String(url).includes("/message_templates")) {
-      if (init && init.method === "POST") { templateCreates.push(JSON.parse(init.body)); templateState = "PENDING"; return new Response(JSON.stringify({ id: "t1" }), { status: 200 }); }
-      return new Response(JSON.stringify({ data: templateState === "NOT_FOUND" ? [] : [{ name: "boleta_emitida_bpgo", language: "es_CL", status: templateState }] }), { status: 200 });
+      if (init && init.method === "POST") { const body = JSON.parse(init.body); templateCreates.push(body); templateStates[body.name] = "PENDING"; return new Response(JSON.stringify({ id: "t1" }), { status: 200 }); }
+      const name = new URL(String(url)).searchParams.get("name");
+      return new Response(JSON.stringify({ data: templateStates[name] === "NOT_FOUND" ? [] : [{ name, language: "es_CL", status: templateStates[name] }] }), { status: 200 });
     }
+    if (String(url).includes("/v21.0/555/uploads")) { uploadCalls.push(String(url)); return new Response(JSON.stringify({ id: "upload:1" }), { status: 200 }); }
+    if (String(url).includes("/v21.0/upload:1")) { uploadCalls.push(String(url)); return new Response(JSON.stringify({ h: "4:sample-handle" }), { status: 200 }); }
     if (String(url).includes("sheet.test")) return new Response(JSON.stringify({ ok: true, rows: sheetRows }), { status: 200 });
     graphCalls.push({ url: String(url), body: init && init.body });
     if (String(url).endsWith("/media")) return new Response(JSON.stringify({ id: "media-1" }), { status: 200 });
@@ -203,26 +207,58 @@ async function sessionToken() {
   assert.equal(coldTry.json.sentToCustomer, false);
   assert.match(coldTry.json.sendError, /falta crear la plantilla/);
   assert.equal(graphCalls.length, 0, "no se manda ningún mensaje libre fuera de la ventana");
-  assert.equal((await call("GET", "/api/boletas/template")).json.status, "NOT_FOUND");
+  const before = (await call("GET", "/api/boletas/template")).json;
+  assert.equal(before.status, "NOT_FOUND");
+  assert.equal(before.documentStatus, "NOT_FOUND");
   const created = await call("POST", "/api/boletas/template");
   assert.equal(created.json.status, "PENDING");
-  assert.equal(templateCreates.length, 1);
-  assert.equal(templateCreates[0].name, "boleta_emitida_bpgo");
-  assert.equal(templateCreates[0].category, "UTILITY");
-  assert.deepEqual(templateCreates[0].components[0].example.body_text, [["1234", "$18.000"]]);
+  assert.equal(created.json.documentStatus, "PENDING");
+  assert.equal(templateCreates.length, 2, "se crean las dos plantillas: aviso y boleta adjunta");
+  const textTemplate = templateCreates.find((t) => t.name === "boleta_emitida_bpgo");
+  const docTemplate = templateCreates.find((t) => t.name === "boleta_adjunta_bpgo");
+  assert.equal(textTemplate.category, "UTILITY");
+  assert.equal(textTemplate.components.length, 1);
+  assert.deepEqual(textTemplate.components[0].example.body_text, [["1234", "$18.000"]]);
+  assert.equal(docTemplate.category, "UTILITY");
+  assert.equal(docTemplate.components[0].type, "HEADER");
+  assert.equal(docTemplate.components[0].format, "DOCUMENT");
+  assert.deepEqual(docTemplate.components[0].example.header_handle, ["4:sample-handle"]);
+  assert.equal(uploadCalls.length, 2, "se sube un PDF de ejemplo a Meta con su API de carga");
+  assert.ok(uploadCalls[0].includes("file_type=application/pdf"));
   assert.equal((await call("GET", "/api/boletas/template", null, false)).status, 401);
   const pendingTry = await call("POST", "/api/boletas/resend", { caseId: "manual:56988889999:8001" });
   assert.match(pendingTry.json.sendError, /pendiente de aprobación/);
-  templateState = "APPROVED";
   const pdfCold = Buffer.from("%PDF-1.4 prueba").toString("base64");
+
+  // Solo el aviso aprobado: llega folio y monto, sin PDF.
+  templateStates.boleta_emitida_bpgo = "APPROVED";
   const viaTemplate = await call("POST", "/api/boletas/resend", { caseId: "manual:56988889999:8001", pdfBase64: pdfCold });
   assert.equal(viaTemplate.json.sentToCustomer, true);
   assert.equal(viaTemplate.json.via, "template");
-  assert.equal(viaTemplate.json.pdfSkipped, true, "fuera de las 24 h el PDF no se puede adjuntar");
+  assert.equal(viaTemplate.json.pdfSkipped, true, "con la plantilla con PDF pendiente el PDF no se puede adjuntar");
   const templateBody = JSON.parse(graphCalls[0].body);
   assert.equal(templateBody.type, "template");
   assert.equal(templateBody.template.name, "boleta_emitida_bpgo");
   assert.deepEqual(templateBody.template.components[0].parameters.map((p) => p.text), ["8001", "$18.000"]);
+
+  // Plantilla con documento aprobada: la boleta (PDF) viaja adjunta aunque el cliente no haya escrito.
+  templateStates.boleta_adjunta_bpgo = "APPROVED";
+  graphCalls.length = 0;
+  const coldWithPdf = await call("POST", "/api/boletas/resend", { caseId: "manual:56988889999:8001", pdfBase64: pdfCold });
+  assert.equal(coldWithPdf.json.sentToCustomer, true);
+  assert.equal(coldWithPdf.json.via, "template-document");
+  assert.equal(coldWithPdf.json.pdfSkipped, false);
+  assert.ok(graphCalls[0].url.endsWith("/media"), "primero se sube el PDF");
+  const docBody = JSON.parse(graphCalls[1].body);
+  assert.equal(docBody.type, "template");
+  assert.equal(docBody.template.name, "boleta_adjunta_bpgo");
+  assert.deepEqual(docBody.template.components[0], { type: "header", parameters: [{ type: "document", document: { id: "media-1", filename: "boleta-8001.pdf" } }] });
+  assert.deepEqual(docBody.template.components[1].parameters.map((p) => p.text), ["8001", "$18.000"]);
+  // Sin PDF sigue saliendo el aviso simple.
+  graphCalls.length = 0;
+  const noPdf = await call("POST", "/api/boletas/resend", { caseId: "manual:56988889999:8001" });
+  assert.equal(noPdf.json.via, "template");
+  assert.equal(JSON.parse(graphCalls[0].body).template.name, "boleta_emitida_bpgo");
 
   // 9) WhatsApp acepta el mensaje pero lo rechaza después (error 131047 real del 2026-12-10): el listado lo refleja.
   const sentRow = DB.raw.prepare("SELECT wa_message_id FROM boletas WHERE case_id = 'manual:56988889999:8001'").get();

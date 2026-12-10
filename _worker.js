@@ -1502,26 +1502,62 @@ const BOLETA_TEMPLATE = {
   text: "Hola 👋 Emitimos tu boleta electrónica N° {{1}} por {{2}} por el servicio de internet BPGO. ¡Gracias por tu pago! 🙌",
   example: ["1234", "$18.000"],
 };
-let boletaTemplateCache = { at: 0, status: null };
+// Segunda plantilla: lleva la boleta (PDF) en el encabezado, para clientes que no escribieron en las últimas 24 h.
+const BOLETA_DOC_TEMPLATE = { name: "boleta_adjunta_bpgo", language: "es_CL", text: BOLETA_TEMPLATE.text, example: BOLETA_TEMPLATE.example };
+const boletaTemplateCache = new Map();
 
-async function boletaTemplateStatus(env, create = false) {
-  if (!create && boletaTemplateCache.status === "APPROVED" && Date.now() - boletaTemplateCache.at < 10 * 60 * 1000) return "APPROVED";
+// PDF mínimo válido: Meta pide un archivo de ejemplo al crear una plantilla con documento en el encabezado.
+function boletaSamplePdf() {
+  const SAMPLE_STREAM = "BT /F1 14 Tf 20 100 Td (Boleta electronica de ejemplo) Tj ET";
+  const objects = ["<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+    "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>",
+    `<< /Length ${SAMPLE_STREAM.length} >>\nstream\n${SAMPLE_STREAM}\nendstream`,
+    "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"];
+  let pdf = "%PDF-1.4\n";
+  const offsets = [];
+  objects.forEach((body, index) => { offsets.push(pdf.length); pdf += `${index + 1} 0 obj\n${body}\nendobj\n`; });
+  const xref = pdf.length;
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n${offsets.map((offset) => `${String(offset).padStart(10, "0")} 00000 n \n`).join("")}`;
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF`;
+  return new TextEncoder().encode(pdf);
+}
+
+// Meta exige un "handle" (no un link) como ejemplo del encabezado: se obtiene con su API de carga reanudable.
+async function uploadBoletaSamplePdf(env, credentials) {
+  const appId = String(env.META_APP_ID || "").trim();
+  if (!appId) throw new Error("Falta META_APP_ID para subir el PDF de ejemplo a Meta.");
+  const bytes = boletaSamplePdf();
+  const startRes = await fetch(`https://graph.facebook.com/v21.0/${appId}/uploads?file_length=${bytes.byteLength}&file_type=application/pdf&access_token=${encodeURIComponent(credentials.accessToken)}`, { method: "POST" });
+  const startData = await startRes.json().catch(() => ({}));
+  if (!startRes.ok || !startData.id) throw new Error("Meta rechazó iniciar la carga del PDF de ejemplo.");
+  const uploadRes = await fetch(`https://graph.facebook.com/v21.0/${startData.id}`, {
+    method: "POST", headers: { authorization: `OAuth ${credentials.accessToken}`, file_offset: "0" }, body: bytes,
+  });
+  const uploadData = await uploadRes.json().catch(() => ({}));
+  if (!uploadRes.ok || !uploadData.h) throw new Error("Meta rechazó la carga del PDF de ejemplo.");
+  return uploadData.h;
+}
+
+async function boletaTemplateStatus(env, create = false, template = BOLETA_TEMPLATE) {
+  const cached = boletaTemplateCache.get(template.name);
+  if (!create && cached?.status === "APPROVED" && Date.now() - cached.at < 10 * 60 * 1000) return "APPROVED";
   const credentials = await getWhatsAppCredentials(env);
   if (!credentials.accessToken || !credentials.wabaId) return "UNAVAILABLE";
   const endpoint = `https://graph.facebook.com/v25.0/${encodeURIComponent(credentials.wabaId)}/message_templates`;
   const headers = { authorization: `Bearer ${credentials.accessToken}`, "content-type": "application/json" };
-  const response = await fetch(`${endpoint}?name=${BOLETA_TEMPLATE.name}&fields=name,status,language,rejected_reason`, { headers }).catch(() => null);
+  const response = await fetch(`${endpoint}?name=${template.name}&fields=name,status,language,rejected_reason`, { headers }).catch(() => null);
   const payload = response ? await response.json().catch(() => ({})) : {};
-  const found = (payload.data || []).find((item) => item.name === BOLETA_TEMPLATE.name && item.language === BOLETA_TEMPLATE.language);
+  const found = (payload.data || []).find((item) => item.name === template.name && item.language === template.language);
   let status = found?.status || "NOT_FOUND";
   if (!found && create) {
-    const created = await fetch(endpoint, { method: "POST", headers, body: JSON.stringify({
-      name: BOLETA_TEMPLATE.name, language: BOLETA_TEMPLATE.language, category: "UTILITY",
-      components: [{ type: "BODY", text: BOLETA_TEMPLATE.text, example: { body_text: [BOLETA_TEMPLATE.example] } }],
-    }) }).catch(() => null);
-    status = created?.ok ? "PENDING" : "ERROR";
+    try {
+      const components = [{ type: "BODY", text: template.text, example: { body_text: [template.example] } }];
+      if (template === BOLETA_DOC_TEMPLATE) components.unshift({ type: "HEADER", format: "DOCUMENT", example: { header_handle: [await uploadBoletaSamplePdf(env, credentials)] } });
+      const created = await fetch(endpoint, { method: "POST", headers, body: JSON.stringify({ name: template.name, language: template.language, category: "UTILITY", components }) }).catch(() => null);
+      status = created?.ok ? "PENDING" : "ERROR";
+    } catch { status = "ERROR"; }
   }
-  boletaTemplateCache = { at: Date.now(), status };
+  boletaTemplateCache.set(template.name, { at: Date.now(), status });
   return status;
 }
 
@@ -1532,13 +1568,34 @@ async function customerWindowOpen(env, phone) {
   return Boolean(last) && Date.now() - last < 23 * 60 * 60 * 1000;
 }
 
-async function sendBoletaTemplate(env, credentials, phone, folio, amount) {
+async function uploadWhatsAppPdf(credentials, bytes, filename) {
+  const form = new FormData();
+  form.append("messaging_product", "whatsapp");
+  form.append("file", new Blob([bytes], { type: "application/pdf" }), filename);
+  form.append("type", "application/pdf");
+  const response = await fetch(`https://graph.facebook.com/v25.0/${encodeURIComponent(credentials.phoneNumberId)}/media`, {
+    method: "POST", headers: { authorization: `Bearer ${credentials.accessToken}` }, body: form,
+  }).catch(() => null);
+  const payload = response ? await response.json().catch(() => ({})) : {};
+  return response?.ok && payload.id ? { id: payload.id } : { error: payload.error?.message || "No se pudo subir el PDF a WhatsApp." };
+}
+
+async function sendBoletaTemplate(env, credentials, phone, folio, amount, pdfBytes) {
   const money = `$${Number(amount).toLocaleString("es-CL")}`;
+  const filename = `boleta-${folio}.pdf`;
+  const template = pdfBytes ? BOLETA_DOC_TEMPLATE : BOLETA_TEMPLATE;
+  const components = [];
+  if (pdfBytes) {
+    const media = await uploadWhatsAppPdf(credentials, pdfBytes, filename);
+    if (!media.id) return { ok: false, error: media.error };
+    components.push({ type: "header", parameters: [{ type: "document", document: { id: media.id, filename } }] });
+  }
+  components.push({ type: "body", parameters: [{ type: "text", text: String(folio) }, { type: "text", text: money }] });
   const response = await fetch(`https://graph.facebook.com/v25.0/${encodeURIComponent(credentials.phoneNumberId)}/messages`, {
     method: "POST",
     headers: { authorization: `Bearer ${credentials.accessToken}`, "content-type": "application/json" },
     body: JSON.stringify({ messaging_product: "whatsapp", recipient_type: "individual", to: phone, type: "template",
-      template: { name: BOLETA_TEMPLATE.name, language: { code: BOLETA_TEMPLATE.language }, components: [{ type: "body", parameters: [{ type: "text", text: String(folio) }, { type: "text", text: money }] }] } }),
+      template: { name: template.name, language: { code: template.language }, components } }),
   }).catch(() => null);
   const payload = response ? await response.json().catch(() => ({})) : {};
   const messageId = payload.messages?.[0]?.id;
@@ -1546,7 +1603,7 @@ async function sendBoletaTemplate(env, credentials, phone, folio, amount) {
     await ensureWhatsAppInboxTable(env);
     await env.DB.prepare(`INSERT OR IGNORE INTO whatsapp_inbox_messages (message_id, phone, direction, message_type, message_text, created_at, raw_json)
       VALUES (?, ?, 'outbound', 'template', ?, ?, ?)`)
-      .bind(messageId, phone, BOLETA_TEMPLATE.text.replace("{{1}}", folio).replace("{{2}}", money), new Date().toISOString(), JSON.stringify(payload)).run();
+      .bind(messageId, phone, template.text.replace("{{1}}", folio).replace("{{2}}", money), new Date().toISOString(), JSON.stringify(payload)).run();
   }
   return { ok: Boolean(response?.ok && messageId), messageId, error: payload.error?.message };
 }
@@ -1556,12 +1613,18 @@ async function sendBoletaToCustomer(env, { phone, folio, amount, serviceMonth, p
     const credentials = await getWhatsAppCredentials(env);
     if (!credentials.accessToken || !credentials.phoneNumberId) return { ok: false, error: "WhatsApp no está conectado." };
     const cleanPdf = String(pdfBase64 || "").replace(/^data:application\/pdf;base64,/, "");
+    const pdfBytes = cleanPdf ? Uint8Array.from(atob(cleanPdf), (char) => char.charCodeAt(0)) : null;
     if (await customerWindowOpen(env, phone)) {
       const text = boletaCustomerMessage(folio, amount, serviceMonth);
-      const sent = cleanPdf
-        ? await sendWhatsAppDocument(env, credentials, phone, Uint8Array.from(atob(cleanPdf), (char) => char.charCodeAt(0)), `boleta-${folio}.pdf`, text)
+      const sent = pdfBytes
+        ? await sendWhatsAppDocument(env, credentials, phone, pdfBytes, `boleta-${folio}.pdf`, text)
         : await sendWhatsAppText(env, credentials, phone, text);
-      return { ...sent, via: cleanPdf ? "document" : "text" };
+      return { ...sent, via: pdfBytes ? "document" : "text" };
+    }
+    // Fuera de las 24 h: solo plantillas aprobadas. Con PDF y la plantilla con documento aprobada, la boleta viaja adjunta.
+    if (pdfBytes && await boletaTemplateStatus(env, false, BOLETA_DOC_TEMPLATE) === "APPROVED") {
+      const sent = await sendBoletaTemplate(env, credentials, phone, folio, amount, pdfBytes);
+      return { ...sent, via: "template-document" };
     }
     const status = await boletaTemplateStatus(env);
     if (status !== "APPROVED") {
@@ -1569,8 +1632,8 @@ async function sendBoletaToCustomer(env, { phone, folio, amount, serviceMonth, p
         ? "El cliente no ha escrito en las últimas 24 h y la plantilla de WhatsApp para boletas aún está pendiente de aprobación de Meta."
         : "El cliente no ha escrito en las últimas 24 h y falta crear la plantilla de WhatsApp para boletas (botón en la página Boletas)." };
     }
-    const sent = await sendBoletaTemplate(env, credentials, phone, folio, amount);
-    return { ...sent, via: "template", pdfSkipped: Boolean(cleanPdf) };
+    const sent = await sendBoletaTemplate(env, credentials, phone, folio, amount, null);
+    return { ...sent, via: "template", pdfSkipped: Boolean(pdfBytes) };
   } catch (error) {
     return { ok: false, error: String(error?.message || error) };
   }
@@ -7120,8 +7183,10 @@ export default {
     if (url.pathname === "/api/boletas/template" && (request.method === "GET" || request.method === "POST")) {
       const session = await readSession(request, env.OPERATIONS_ADMIN_SECRET);
       if (!session) return Response.json({ ok: false, error: "Sesion no autorizada." }, { status: 401 });
-      const status = await boletaTemplateStatus(env, request.method === "POST");
-      return Response.json({ ok: true, name: BOLETA_TEMPLATE.name, status, text: BOLETA_TEMPLATE.text });
+      const create = request.method === "POST";
+      const status = await boletaTemplateStatus(env, create);
+      const documentStatus = await boletaTemplateStatus(env, create, BOLETA_DOC_TEMPLATE);
+      return Response.json({ ok: true, name: BOLETA_TEMPLATE.name, status, documentStatus, text: BOLETA_TEMPLATE.text });
     }
 
     if (url.pathname === "/api/boletas/resend" && request.method === "POST") {
