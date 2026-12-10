@@ -47,7 +47,7 @@ async function sessionToken() {
   DB.raw.prepare("INSERT INTO app_state (id, data, updated_at) VALUES ('main', ?, '2026-12-01 10:00:00')").run(JSON.stringify({
     billingRecords: [{ phone: "56911111111", rut: "11.111.111-1", customerName: "Cliente Uno" }],
   }));
-  const env = { DB, OPERATIONS_ADMIN_SECRET: SECRET, WHATSAPP_ACCESS_TOKEN: "token", WHATSAPP_PHONE_NUMBER_ID: "123", BILLING_SHEETS_SYNC_URL: "https://sheet.test/sync" };
+  const env = { DB, OPERATIONS_ADMIN_SECRET: SECRET, WHATSAPP_ACCESS_TOKEN: "token", WHATSAPP_PHONE_NUMBER_ID: "123", WHATSAPP_WABA_ID: "999", BILLING_SHEETS_SYNC_URL: "https://sheet.test/sync" };
   // Planilla simulada: el RUT del cliente 4 solo está ahí (no en los registros de cobranza).
   const monthName = new Date().toLocaleString("es-CL", { month: "long", timeZone: "America/Santiago" }).toLowerCase();
   const sheetRows = [
@@ -65,7 +65,10 @@ async function sessionToken() {
     return { status: response.status, json: await response.json().catch(() => ({})) };
   };
   await call("GET", "/api/whatsapp/automation-cases"); // fuerza ensureWhatsAppAutomationTable
+  await call("GET", "/api/whatsapp/inbox"); // fuerza ensureWhatsAppInboxTable
   const now = new Date().toISOString();
+  const wroteRecently = (phone) => DB.raw.prepare("INSERT INTO whatsapp_inbox_messages (message_id, phone, direction, message_type, message_text, created_at) VALUES (?, ?, 'inbound', 'text', 'hola', ?)").run(`in-${phone}`, phone, new Date(Date.now() - 3600_000).toISOString());
+  ["56911111111", "56944444444", "56955555555", "56977777777"].forEach(wroteRecently);
   const seed = DB.raw.prepare(`INSERT INTO whatsapp_automation_cases (id, source_message_id, phone, customer_name, case_type, status, service_month, amount, decision_note, created_at, updated_at)
     VALUES (?, ?, ?, ?, 'payment', ?, ?, ?, ?, ?, datetime('now'))`);
   seed.run("caso-a", "m-a", "56911111111", "Cliente Uno", "approved", "diciembre", 18000, "Pago confirmado y aplicado a facturación vía botón de WhatsApp.", now);
@@ -76,7 +79,13 @@ async function sessionToken() {
   // WhatsApp simulado.
   const graphCalls = [];
   let failMessages = false;
+  let templateState = "NOT_FOUND";
+  const templateCreates = [];
   global.fetch = async (url, init) => {
+    if (String(url).includes("/message_templates")) {
+      if (init && init.method === "POST") { templateCreates.push(JSON.parse(init.body)); templateState = "PENDING"; return new Response(JSON.stringify({ id: "t1" }), { status: 200 }); }
+      return new Response(JSON.stringify({ data: templateState === "NOT_FOUND" ? [] : [{ name: "boleta_emitida_bpgo", language: "es_CL", status: templateState }] }), { status: 200 });
+    }
     if (String(url).includes("sheet.test")) return new Response(JSON.stringify({ ok: true, rows: sheetRows }), { status: 200 });
     graphCalls.push({ url: String(url), body: init && init.body });
     if (String(url).endsWith("/media")) return new Response(JSON.stringify({ id: "media-1" }), { status: 200 });
@@ -185,6 +194,51 @@ async function sessionToken() {
   assert.equal(failedManual.json.sentToCustomer, false);
   failMessages = false;
   assert.equal((await call("POST", "/api/boletas/resend", { caseId: "manual:56977777777:7003" })).json.sentToCustomer, true);
+
+  // 8) Fuera de las 24 h solo sirve una plantilla aprobada: nunca se manda un mensaje libre que WhatsApp rechazaría después.
+  graphCalls.length = 0;
+  const cold = { phone: "56988889999", name: "Cliente Frio", amount: 18000, serviceMonth: "diciembre" };
+  let coldTry = await call("POST", "/api/boletas/manual", { ...cold, folio: "8001" });
+  assert.equal(coldTry.status, 200);
+  assert.equal(coldTry.json.sentToCustomer, false);
+  assert.match(coldTry.json.sendError, /falta crear la plantilla/);
+  assert.equal(graphCalls.length, 0, "no se manda ningún mensaje libre fuera de la ventana");
+  assert.equal((await call("GET", "/api/boletas/template")).json.status, "NOT_FOUND");
+  const created = await call("POST", "/api/boletas/template");
+  assert.equal(created.json.status, "PENDING");
+  assert.equal(templateCreates.length, 1);
+  assert.equal(templateCreates[0].name, "boleta_emitida_bpgo");
+  assert.equal(templateCreates[0].category, "UTILITY");
+  assert.deepEqual(templateCreates[0].components[0].example.body_text, [["1234", "$18.000"]]);
+  assert.equal((await call("GET", "/api/boletas/template", null, false)).status, 401);
+  const pendingTry = await call("POST", "/api/boletas/resend", { caseId: "manual:56988889999:8001" });
+  assert.match(pendingTry.json.sendError, /pendiente de aprobación/);
+  templateState = "APPROVED";
+  const pdfCold = Buffer.from("%PDF-1.4 prueba").toString("base64");
+  const viaTemplate = await call("POST", "/api/boletas/resend", { caseId: "manual:56988889999:8001", pdfBase64: pdfCold });
+  assert.equal(viaTemplate.json.sentToCustomer, true);
+  assert.equal(viaTemplate.json.via, "template");
+  assert.equal(viaTemplate.json.pdfSkipped, true, "fuera de las 24 h el PDF no se puede adjuntar");
+  const templateBody = JSON.parse(graphCalls[0].body);
+  assert.equal(templateBody.type, "template");
+  assert.equal(templateBody.template.name, "boleta_emitida_bpgo");
+  assert.deepEqual(templateBody.template.components[0].parameters.map((p) => p.text), ["8001", "$18.000"]);
+
+  // 9) WhatsApp acepta el mensaje pero lo rechaza después (error 131047 real del 2026-12-10): el listado lo refleja.
+  const sentRow = DB.raw.prepare("SELECT wa_message_id FROM boletas WHERE case_id = 'manual:56988889999:8001'").get();
+  assert.ok(sentRow.wa_message_id, "se guarda el id del mensaje para seguir su entrega");
+  let row = (await call("GET", "/api/boletas/issued")).json.issued.find((item) => item.folio === "8001");
+  assert.equal(row.delivery_status, null);
+  assert.equal(row.delivery_failure, null);
+  DB.raw.prepare("INSERT INTO whatsapp_message_status (message_id, recipient, status, error_json) VALUES (?, '56988889999', 'failed', ?)")
+    .run(sentRow.wa_message_id, JSON.stringify({ code: 131047, title: "Re-engagement message" }));
+  row = (await call("GET", "/api/boletas/issued")).json.issued.find((item) => item.folio === "8001");
+  assert.equal(row.delivery_status, "failed");
+  assert.match(row.delivery_failure, /24 horas/);
+  DB.raw.prepare("UPDATE whatsapp_message_status SET status = 'delivered', error_json = NULL WHERE message_id = ?").run(sentRow.wa_message_id);
+  row = (await call("GET", "/api/boletas/issued")).json.issued.find((item) => item.folio === "8001");
+  assert.equal(row.delivery_status, "delivered");
+  assert.equal(row.delivery_failure, null);
 
   fs.rmSync(tmp, { recursive: true, force: true });
   console.log("boletas-api.test.js OK");

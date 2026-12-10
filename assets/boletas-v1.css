@@ -41,3 +41,8 @@
 .boletas-dialog-help{margin:12px 0 0;padding:10px 12px;border-radius:8px;background:#f1f6f5;color:#294842;font-size:12.5px;line-height:1.45}
 .boletas-dialog footer{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
 .boletas-dialog [data-boletas-d-status]{margin-top:12px}
+.boletas-pending{color:#536965;font-weight:800;font-size:13px;max-width:320px;text-align:right}
+.boletas-template{display:flex;justify-content:space-between;align-items:center;gap:16px;margin:0 0 18px;padding:14px 16px;border:1px solid #f0c27b;border-radius:12px;background:#fff8ec}
+.boletas-template strong{display:block}
+.boletas-template p{margin:4px 0;color:#6b4a14}
+.boletas-template small{color:#8a6a2f}

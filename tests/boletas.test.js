@@ -90,4 +90,17 @@ assert.match(panel, /window\.confirm\("Registrar la boleta/, "la ventana debe co
 assert.match(worker, /url\.pathname === "\/api\/boletas\/manual"[\s\S]{0,200}readSession/);
 assert.match(worker, /url\.pathname === "\/api\/boletas\/customer"[\s\S]{0,200}readSession/);
 
+// Entrega real (caso 2026-12-10: WhatsApp aceptó el envío y lo rechazó después por la ventana de 24 h): la pantalla no dice
+// "enviada" como si fuera entregada, sigue el estado, avisa de la plantilla y no borra el resultado al recargar.
+assert.match(panel, /function watchDelivery/);
+assert.match(panel, /Confirmando entrega/);
+assert.match(panel, /Entregada al cliente/);
+assert.match(panel, /WhatsApp no la entregó/);
+assert.match(panel, /data-boletas-template-create/);
+assert.match(panel, /async function load\(keepStatus\)/);
+assert.match(panel, /addEventListener\("click", \(\) => load\(\)\)/, "el botón Actualizar no debe pasar el evento como keepStatus");
+assert.ok(!/Boleta N° " \+ data\.folio \+ " registrada y enviada al cliente por WhatsApp\.\"/.test(panel), "no debe afirmar entrega antes de confirmarla");
+assert.match(worker, /customerWindowOpen\(env, phone\)/);
+assert.match(worker, /boleta_emitida_bpgo/);
+
 console.log("boletas.test.js OK");

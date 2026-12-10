@@ -67,9 +67,9 @@
     root = document.createElement("div");
     root.id = "boletas-overlay";
     root.hidden = true;
-    root.innerHTML = '<div class="boletas-page"><header class="boletas-header"><div><p class="eyebrow">Facturación</p><h1>Boletas</h1><p>Pagos por transferencia y CajaVecina ya confirmados que aún no tienen boleta. Emite la boleta en el SII con tu sesión, registra el folio acá y el cliente la recibe por WhatsApp.</p></div><div class="boletas-header-actions"><a class="btn secondary" href="' + SII_URL + '" target="_blank" rel="noopener noreferrer">Abrir SII</a><button type="button" class="btn secondary" data-boletas-refresh>Actualizar</button></div></header><div data-boletas-status></div><h2 class="boletas-section">Pendientes de boleta</h2><div data-boletas-pending></div><h2 class="boletas-section">Emitidas recientes</h2><div data-boletas-issued></div></div>';
+    root.innerHTML = '<div class="boletas-page"><header class="boletas-header"><div><p class="eyebrow">Facturación</p><h1>Boletas</h1><p>Pagos por transferencia y CajaVecina ya confirmados que aún no tienen boleta. Emite la boleta en el SII con tu sesión, registra el folio acá y el cliente la recibe por WhatsApp.</p></div><div class="boletas-header-actions"><a class="btn secondary" href="' + SII_URL + '" target="_blank" rel="noopener noreferrer">Abrir SII</a><button type="button" class="btn secondary" data-boletas-refresh>Actualizar</button></div></header><div data-boletas-status></div><div data-boletas-template></div><h2 class="boletas-section">Pendientes de boleta</h2><div data-boletas-pending></div><h2 class="boletas-section">Emitidas recientes</h2><div data-boletas-issued></div></div>';
     document.body.appendChild(root);
-    root.querySelector("[data-boletas-refresh]").addEventListener("click", load);
+    root.querySelector("[data-boletas-refresh]").addEventListener("click", () => load());
     return root;
   }
 
@@ -142,26 +142,76 @@
       + '<button type="button" class="btn small" data-boletas-register>Registrar y enviar al cliente</button></div></article>';
   }
 
+  // WhatsApp acepta el envío al instante pero la entrega se confirma después: "enviada" no es "entregada".
+  function describeSend(data) {
+    if (!data.sentToCustomer) return { text: "no se pudo enviar por WhatsApp: " + (data.sendError || "error desconocido") + ".", kind: "error" };
+    if (data.via === "template") return { text: "enviada con la plantilla de WhatsApp" + (data.pdfSkipped ? " (fuera de las 24 h no se puede adjuntar el PDF: solo llega el aviso con folio y monto)" : "") + ". Confirmando entrega…", kind: "pending" };
+    return { text: "enviada por WhatsApp. Confirmando entrega…", kind: "pending" };
+  }
+
+  // Consulta unos segundos el estado de entrega real del mensaje y avisa cuando WhatsApp lo confirma o lo rechaza.
+  async function watchDelivery(caseId, onResult) {
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      await new Promise((resolve) => window.setTimeout(resolve, 3000));
+      try {
+        const data = await api("/api/boletas/issued");
+        const item = (data.issued || []).find((entry) => entry.case_id === caseId);
+        const status = item ? String(item.delivery_status || "").toLowerCase() : "";
+        if (item && (item.delivery_failure || status === "failed")) { onResult({ ok: false, message: item.delivery_failure || "WhatsApp no la entregó." }); return; }
+        if (status === "delivered" || status === "read") { onResult({ ok: true }); return; }
+      } catch (error) { /* se reintenta */ }
+    }
+    onResult(null);
+  }
+
   function issuedCard(item) {
     const who = escapeHtml(item.customer_name || "Titular sin identificar");
-    const state = item.sent_to_customer_at
-      ? '<span class="boletas-ok">Enviada al cliente</span>'
-      : '<span class="boletas-warn">No se pudo enviar' + (item.send_error ? ": " + escapeHtml(item.send_error) : "") + "</span>";
-    const resend = item.sent_to_customer_at ? "" : '<div class="boletas-register"><label>PDF (opcional)<input type="file" accept="application/pdf" data-boletas-pdf /></label><button type="button" class="btn secondary small" data-boletas-resend>Reenviar</button></div>';
+    const status = String(item.delivery_status || "").toLowerCase();
+    const viaTemplate = item.sent_via === "template" ? " (plantilla, sin PDF)" : "";
+    let state;
+    let needsResend = false;
+    if (!item.sent_to_customer_at) {
+      state = '<span class="boletas-warn">No se pudo enviar' + (item.send_error ? ": " + escapeHtml(item.send_error) : "") + "</span>";
+      needsResend = true;
+    } else if (item.delivery_failure || status === "failed") {
+      state = '<span class="boletas-warn">WhatsApp no la entregó: ' + escapeHtml(item.delivery_failure || "error de entrega") + "</span>";
+      needsResend = true;
+    } else if (status === "delivered" || status === "read") {
+      state = '<span class="boletas-ok">Entregada al cliente ✓' + viaTemplate + "</span>";
+    } else {
+      state = '<span class="boletas-pending">Enviada, esperando confirmación de WhatsApp…' + viaTemplate + "</span>";
+    }
+    const resend = needsResend ? '<div class="boletas-register"><label>PDF (opcional, solo llega si el cliente escribió en las últimas 24 h)<input type="file" accept="application/pdf" data-boletas-pdf /></label><button type="button" class="btn secondary small" data-boletas-resend>Reenviar</button></div>' : "";
     return '<article class="boletas-card issued" data-case-id="' + escapeHtml(item.case_id) + '"><header><div><strong>Boleta N° ' + escapeHtml(item.folio) + " · " + who + "</strong><small>" + escapeHtml(money(item.amount)) + (item.service_month ? " · " + escapeHtml(item.service_month) : "") + " · +" + escapeHtml(item.phone) + " · " + escapeHtml(new Date(item.created_at.replace(" ", "T") + (item.created_at.includes("Z") ? "" : "Z")).toLocaleString("es-CL")) + "</small></div>" + state + "</header>" + resend + "</article>";
   }
 
-  async function load() {
+  // Fuera de las 24 h WhatsApp solo entrega plantillas aprobadas por Meta: este aviso muestra su estado y permite enviarla a aprobación.
+  function templateBanner(info) {
+    if (!info || info.status === "APPROVED") return "";
+    const messages = {
+      NOT_FOUND: "Falta la plantilla de WhatsApp para boletas. Sin ella, las boletas de clientes que no escribieron en las últimas 24 h no se pueden enviar.",
+      PENDING: "La plantilla de WhatsApp para boletas está pendiente de aprobación de Meta (suele tardar minutos u horas).",
+      REJECTED: "Meta rechazó la plantilla de WhatsApp para boletas.",
+      ERROR: "No se pudo enviar la plantilla a Meta.",
+      UNAVAILABLE: "WhatsApp no está conectado: no se pudo revisar la plantilla.",
+    };
+    const button = info.status === "NOT_FOUND" || info.status === "ERROR" ? '<button type="button" class="btn small" data-boletas-template-create>Enviar plantilla a aprobación de Meta</button>' : "";
+    return '<div class="boletas-template"><div><strong>Plantilla de WhatsApp</strong><p>' + escapeHtml(messages[info.status] || ("Estado: " + info.status)) + '</p><small>Texto: ' + escapeHtml(info.text || "") + "</small></div>" + button + "</div>";
+  }
+
+  // keepStatus: recargar las listas sin borrar el mensaje de resultado que se acaba de mostrar.
+  async function load(keepStatus) {
     if (loading) return;
     loading = true;
     const root = overlayRoot();
     if (!root) { loading = false; return; }
     const pendingBox = root.querySelector("[data-boletas-pending]");
     const issuedBox = root.querySelector("[data-boletas-issued]");
-    setStatus("Buscando pagos sin boleta…", "pending");
+    if (keepStatus !== true) setStatus("Buscando pagos sin boleta…", "pending");
     try {
-      const [pending, issued] = await Promise.all([api("/api/boletas/pending"), api("/api/boletas/issued")]);
-      setStatus("");
+      const [pending, issued, template] = await Promise.all([api("/api/boletas/pending"), api("/api/boletas/issued"), api("/api/boletas/template").catch(() => null)]);
+      if (keepStatus !== true) setStatus("");
+      root.querySelector("[data-boletas-template]").innerHTML = templateBanner(template);
       updateBadge((pending.pending || []).length);
       pendingBox.innerHTML = (pending.pending || []).length ? pending.pending.map(pendingCard).join("") : '<div class="whatsapp-inbox-empty">No hay pagos pendientes de boleta.</div>';
       issuedBox.innerHTML = (issued.issued || []).length ? issued.issued.map(issuedCard).join("") : '<div class="whatsapp-inbox-empty">Todavía no hay boletas registradas.</div>';
@@ -190,12 +240,14 @@
     try {
       const pdfBase64 = await readPdf(card.querySelector("[data-boletas-pdf]").files[0]);
       const data = await api("/api/boletas/issued", { method: "POST", headers: authHeaders(true), body: JSON.stringify({ caseId: card.dataset.caseId, folio, pdfBase64 }) });
-      setStatus(data.sentToCustomer ? "Boleta N° " + data.folio + " registrada y enviada al cliente." : "Boleta N° " + data.folio + " registrada, pero no se pudo enviar al cliente: " + (data.sendError || "error desconocido") + ". Puedes reenviarla desde Emitidas recientes.", data.sentToCustomer ? "ok" : "error");
+      const sent = describeSend(data);
+      setStatus("Boleta N° " + data.folio + " registrada: " + sent.text, sent.kind);
+      if (data.sentToCustomer) watchDelivery(data.caseId, (result) => { if (result) { setStatus(result.ok ? "Boleta N° " + data.folio + " entregada al cliente ✓" : "Boleta N° " + data.folio + ": " + result.message, result.ok ? "ok" : "error"); load(true); } });
     } catch (error) {
       setStatus(error.message, "error");
     }
     button.disabled = false;
-    load();
+    load(true);
   }
 
   async function resendBoleta(button) {
@@ -204,17 +256,27 @@
     try {
       const pdfBase64 = await readPdf(card.querySelector("[data-boletas-pdf]").files[0]);
       const data = await api("/api/boletas/resend", { method: "POST", headers: authHeaders(true), body: JSON.stringify({ caseId: card.dataset.caseId, pdfBase64 }) });
-      setStatus(data.sentToCustomer ? "Boleta reenviada al cliente." : "Tampoco se pudo enviar: " + (data.sendError || "error desconocido"), data.sentToCustomer ? "ok" : "error");
+      const sent = describeSend(data);
+      setStatus("Boleta " + sent.text, sent.kind);
+      if (data.sentToCustomer) watchDelivery(data.caseId, (result) => { if (result) { setStatus(result.ok ? "Boleta entregada al cliente ✓" : "Reenvío: " + result.message, result.ok ? "ok" : "error"); load(true); } });
     } catch (error) {
       setStatus(error.message, "error");
     }
     button.disabled = false;
-    load();
+    load(true);
   }
 
   document.addEventListener("click", (event) => {
     const copy = event.target.closest("[data-boletas-copy]");
     if (copy) { copyText(copy); return; }
+    const createTemplate = event.target.closest("[data-boletas-template-create]");
+    if (createTemplate) {
+      createTemplate.disabled = true;
+      api("/api/boletas/template", { method: "POST", headers: authHeaders(true) })
+        .then((data) => { setStatus(data.status === "PENDING" ? "Plantilla enviada a Meta para su aprobación." : "Estado de la plantilla: " + data.status, data.status === "ERROR" ? "error" : "ok"); load(true); })
+        .catch((error) => { setStatus(error.message, "error"); createTemplate.disabled = false; });
+      return;
+    }
     const register = event.target.closest("[data-boletas-register]");
     if (register) { registerBoleta(register); return; }
     const resend = event.target.closest("[data-boletas-resend]");
@@ -288,11 +350,13 @@
         send.removeAttribute("data-boletas-d-send");
         send.setAttribute("data-boletas-d-close", "");
         send.textContent = "Listo";
+        const sent = describeSend(data);
+        dialogStatus(dialog, "Boleta N° " + data.folio + " registrada: " + sent.text + (data.sentToCustomer ? "" : " Puedes reenviarla desde Boletas > Emitidas recientes."), sent.kind);
         if (data.sentToCustomer) {
-          dialogStatus(dialog, "Boleta N° " + data.folio + " registrada y enviada al cliente por WhatsApp.", "ok");
-          window.setTimeout(closeDialog, 2500);
-        } else {
-          dialogStatus(dialog, "Boleta N° " + data.folio + " registrada, pero no se pudo enviar por WhatsApp: " + (data.sendError || "error desconocido") + ". Puedes reenviarla desde Boletas > Emitidas recientes.", "error");
+          watchDelivery(data.caseId, (result) => {
+            if (!result || !document.getElementById("boletas-dialog")) return;
+            dialogStatus(dialog, result.ok ? "Boleta N° " + data.folio + " entregada al cliente por WhatsApp ✓" : "Boleta N° " + data.folio + " registrada, pero WhatsApp no la entregó: " + result.message + " Puedes reenviarla desde Boletas > Emitidas recientes.", result.ok ? "ok" : "error");
+          });
         }
       } catch (error) {
         dialogStatus(dialog, error.message, "error");

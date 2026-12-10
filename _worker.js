@@ -1436,6 +1436,9 @@ async function ensureBoletasTable(env) {
     created_by TEXT,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
   )`).run();
+  // Id del mensaje de WhatsApp (para saber si de verdad se entregó) y por dónde salió (chat libre o plantilla).
+  await env.DB.prepare("ALTER TABLE boletas ADD COLUMN wa_message_id TEXT").run().catch(() => null);
+  await env.DB.prepare("ALTER TABLE boletas ADD COLUMN sent_via TEXT").run().catch(() => null);
   SCHEMA_READY.add("ensureBoletasTable");
 }
 
@@ -1491,20 +1494,93 @@ function boletaCustomerMessage(folio, amount, serviceMonth) {
 }
 
 // Envía la boleta al chat del cliente: PDF si lo adjuntaron, si no el aviso con el folio. Nunca lanza: devuelve { ok, error }.
+// WhatsApp solo entrega mensajes libres (texto o PDF) si el cliente escribió en las últimas 24 h; fuera de esa ventana el
+// envío se acepta pero falla después (error 131047, caso real 2026-12-10). Fuera de la ventana solo sirve una plantilla aprobada.
+const BOLETA_TEMPLATE = {
+  name: "boleta_emitida_bpgo",
+  language: "es_CL",
+  text: "Hola 👋 Emitimos tu boleta electrónica N° {{1}} por {{2}} por el servicio de internet BPGO. ¡Gracias por tu pago! 🙌",
+  example: ["1234", "$18.000"],
+};
+let boletaTemplateCache = { at: 0, status: null };
+
+async function boletaTemplateStatus(env, create = false) {
+  if (!create && boletaTemplateCache.status === "APPROVED" && Date.now() - boletaTemplateCache.at < 10 * 60 * 1000) return "APPROVED";
+  const credentials = await getWhatsAppCredentials(env);
+  if (!credentials.accessToken || !credentials.wabaId) return "UNAVAILABLE";
+  const endpoint = `https://graph.facebook.com/v25.0/${encodeURIComponent(credentials.wabaId)}/message_templates`;
+  const headers = { authorization: `Bearer ${credentials.accessToken}`, "content-type": "application/json" };
+  const response = await fetch(`${endpoint}?name=${BOLETA_TEMPLATE.name}&fields=name,status,language,rejected_reason`, { headers }).catch(() => null);
+  const payload = response ? await response.json().catch(() => ({})) : {};
+  const found = (payload.data || []).find((item) => item.name === BOLETA_TEMPLATE.name && item.language === BOLETA_TEMPLATE.language);
+  let status = found?.status || "NOT_FOUND";
+  if (!found && create) {
+    const created = await fetch(endpoint, { method: "POST", headers, body: JSON.stringify({
+      name: BOLETA_TEMPLATE.name, language: BOLETA_TEMPLATE.language, category: "UTILITY",
+      components: [{ type: "BODY", text: BOLETA_TEMPLATE.text, example: { body_text: [BOLETA_TEMPLATE.example] } }],
+    }) }).catch(() => null);
+    status = created?.ok ? "PENDING" : "ERROR";
+  }
+  boletaTemplateCache = { at: Date.now(), status };
+  return status;
+}
+
+async function customerWindowOpen(env, phone) {
+  await ensureWhatsAppInboxTable(env);
+  const row = await env.DB.prepare("SELECT MAX(created_at) AS last FROM whatsapp_inbox_messages WHERE phone = ? AND direction = 'inbound'").bind(phone).first();
+  const last = row?.last ? Date.parse(row.last) : 0;
+  return Boolean(last) && Date.now() - last < 23 * 60 * 60 * 1000;
+}
+
+async function sendBoletaTemplate(env, credentials, phone, folio, amount) {
+  const money = `$${Number(amount).toLocaleString("es-CL")}`;
+  const response = await fetch(`https://graph.facebook.com/v25.0/${encodeURIComponent(credentials.phoneNumberId)}/messages`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${credentials.accessToken}`, "content-type": "application/json" },
+    body: JSON.stringify({ messaging_product: "whatsapp", recipient_type: "individual", to: phone, type: "template",
+      template: { name: BOLETA_TEMPLATE.name, language: { code: BOLETA_TEMPLATE.language }, components: [{ type: "body", parameters: [{ type: "text", text: String(folio) }, { type: "text", text: money }] }] } }),
+  }).catch(() => null);
+  const payload = response ? await response.json().catch(() => ({})) : {};
+  const messageId = payload.messages?.[0]?.id;
+  if (response?.ok && messageId) {
+    await ensureWhatsAppInboxTable(env);
+    await env.DB.prepare(`INSERT OR IGNORE INTO whatsapp_inbox_messages (message_id, phone, direction, message_type, message_text, created_at, raw_json)
+      VALUES (?, ?, 'outbound', 'template', ?, ?, ?)`)
+      .bind(messageId, phone, BOLETA_TEMPLATE.text.replace("{{1}}", folio).replace("{{2}}", money), new Date().toISOString(), JSON.stringify(payload)).run();
+  }
+  return { ok: Boolean(response?.ok && messageId), messageId, error: payload.error?.message };
+}
+
 async function sendBoletaToCustomer(env, { phone, folio, amount, serviceMonth, pdfBase64 }) {
   try {
     const credentials = await getWhatsAppCredentials(env);
     if (!credentials.accessToken || !credentials.phoneNumberId) return { ok: false, error: "WhatsApp no está conectado." };
-    const text = boletaCustomerMessage(folio, amount, serviceMonth);
     const cleanPdf = String(pdfBase64 || "").replace(/^data:application\/pdf;base64,/, "");
-    if (cleanPdf) {
-      const bytes = Uint8Array.from(atob(cleanPdf), (char) => char.charCodeAt(0));
-      return await sendWhatsAppDocument(env, credentials, phone, bytes, `boleta-${folio}.pdf`, text);
+    if (await customerWindowOpen(env, phone)) {
+      const text = boletaCustomerMessage(folio, amount, serviceMonth);
+      const sent = cleanPdf
+        ? await sendWhatsAppDocument(env, credentials, phone, Uint8Array.from(atob(cleanPdf), (char) => char.charCodeAt(0)), `boleta-${folio}.pdf`, text)
+        : await sendWhatsAppText(env, credentials, phone, text);
+      return { ...sent, via: cleanPdf ? "document" : "text" };
     }
-    return await sendWhatsAppText(env, credentials, phone, text);
+    const status = await boletaTemplateStatus(env);
+    if (status !== "APPROVED") {
+      return { ok: false, needsTemplate: true, error: status === "PENDING"
+        ? "El cliente no ha escrito en las últimas 24 h y la plantilla de WhatsApp para boletas aún está pendiente de aprobación de Meta."
+        : "El cliente no ha escrito en las últimas 24 h y falta crear la plantilla de WhatsApp para boletas (botón en la página Boletas)." };
+    }
+    const sent = await sendBoletaTemplate(env, credentials, phone, folio, amount);
+    return { ...sent, via: "template", pdfSkipped: Boolean(cleanPdf) };
   } catch (error) {
     return { ok: false, error: String(error?.message || error) };
   }
+}
+
+// Guarda el resultado del envío (id del mensaje para seguir su entrega) y arma la respuesta del panel.
+async function recordBoletaSend(env, caseId, folio, sent) {
+  await env.DB.prepare("UPDATE boletas SET sent_to_customer_at = ?, send_error = ?, wa_message_id = ?, sent_via = ? WHERE case_id = ?")
+    .bind(sent.ok ? new Date().toISOString() : null, sent.ok ? null : String(sent.error || "No se pudo enviar").slice(0, 300), sent.messageId || null, sent.via || null, caseId).run();
+  return { sentToCustomer: Boolean(sent.ok), sendError: sent.ok ? null : sent.error || null, via: sent.via || null, pdfSkipped: Boolean(sent.pdfSkipped), caseId, folio };
 }
 
 // El PDF llega en base64 desde el panel: debe empezar como un PDF real y no pasar de ~5 MB.
@@ -1514,6 +1590,16 @@ function boletaPdfProblem(pdfBase64) {
   if (clean.length > 7_000_000) return "El PDF pesa demasiado (máximo 5 MB).";
   if (!clean.startsWith("JVBER")) return "El archivo adjunto no es un PDF.";
   return null;
+}
+
+// Motivo legible cuando WhatsApp acepta el mensaje pero luego no lo entrega.
+function boletaDeliveryFailure(status, errorJson) {
+  if (String(status || "").toLowerCase() !== "failed") return null;
+  let code = null;
+  try { code = JSON.parse(errorJson || "{}").code; } catch { code = null; }
+  if (Number(code) === 131047) return "Pasaron más de 24 horas desde que el cliente escribió: WhatsApp no entrega mensajes libres fuera de esa ventana.";
+  if (Number(code) === 131026) return "El número no tiene WhatsApp o no puede recibir el mensaje.";
+  return code ? `WhatsApp no la entregó (código ${code}).` : "WhatsApp no la entregó.";
 }
 
 async function boletaFolioTaken(env, folio) {
@@ -6978,18 +7064,19 @@ export default {
       if (!inserted.meta?.changes) return Response.json({ ok: false, error: "Ese pago ya tiene boleta registrada." }, { status: 409 });
       // Envío al cliente: PDF si lo subieron, si no solo el aviso con el folio. Un fallo de envío no deshace el registro.
       const sent = await sendBoletaToCustomer(env, { phone: pending.phone, folio, amount: pending.amount, serviceMonth: pending.serviceMonth, pdfBase64: body.pdfBase64 });
-      await env.DB.prepare("UPDATE boletas SET sent_to_customer_at = ?, send_error = ? WHERE case_id = ?")
-        .bind(sent.ok ? new Date().toISOString() : null, sent.ok ? null : String(sent.error || "No se pudo enviar").slice(0, 300), caseId).run();
-      return Response.json({ ok: true, folio, sentToCustomer: Boolean(sent.ok), sendError: sent.ok ? null : sent.error || null });
+      return Response.json({ ok: true, ...(await recordBoletaSend(env, caseId, folio, sent)) });
     }
 
     if (url.pathname === "/api/boletas/issued" && request.method === "GET") {
       const session = await readSession(request, env.OPERATIONS_ADMIN_SECRET);
       if (!session) return Response.json({ ok: false, error: "Sesion no autorizada." }, { status: 401 });
       await ensureBoletasTable(env);
-      const rows = await env.DB.prepare(`SELECT case_id, phone, customer_name, rut, amount, service_month, folio, sent_to_customer_at, send_error, created_at
-        FROM boletas ORDER BY created_at DESC LIMIT 100`).all();
-      return Response.json({ ok: true, issued: rows.results || [] });
+      await ensureWhatsAppStatusTable(env);
+      const rows = await env.DB.prepare(`SELECT b.case_id, b.phone, b.customer_name, b.rut, b.amount, b.service_month, b.folio, b.sent_to_customer_at, b.send_error, b.sent_via, b.created_at,
+          s.status AS delivery_status, s.error_json AS delivery_error
+        FROM boletas b LEFT JOIN whatsapp_message_status s ON s.message_id = b.wa_message_id
+        ORDER BY b.created_at DESC LIMIT 100`).all();
+      return Response.json({ ok: true, issued: (rows.results || []).map(({ delivery_error, ...item }) => ({ ...item, delivery_failure: boletaDeliveryFailure(item.delivery_status, delivery_error) })) });
     }
 
     // Datos para generar una boleta desde un cliente: RUT (planilla) y boletas ya registradas de ese teléfono.
@@ -7027,9 +7114,14 @@ export default {
         .bind(crypto.randomUUID(), `manual:${phone}:${folio}`, phone, name, rut, amount, serviceMonth, folio, String(session?.user || session?.name || "panel")).run();
       if (!inserted.meta?.changes) return Response.json({ ok: false, error: "Esa boleta ya está registrada." }, { status: 409 });
       const sent = await sendBoletaToCustomer(env, { phone, folio, amount, serviceMonth, pdfBase64: body.pdfBase64 });
-      await env.DB.prepare("UPDATE boletas SET sent_to_customer_at = ?, send_error = ? WHERE case_id = ?")
-        .bind(sent.ok ? new Date().toISOString() : null, sent.ok ? null : String(sent.error || "No se pudo enviar").slice(0, 300), `manual:${phone}:${folio}`).run();
-      return Response.json({ ok: true, folio, sentToCustomer: Boolean(sent.ok), sendError: sent.ok ? null : sent.error || null });
+      return Response.json({ ok: true, ...(await recordBoletaSend(env, `manual:${phone}:${folio}`, folio, sent)) });
+    }
+
+    if (url.pathname === "/api/boletas/template" && (request.method === "GET" || request.method === "POST")) {
+      const session = await readSession(request, env.OPERATIONS_ADMIN_SECRET);
+      if (!session) return Response.json({ ok: false, error: "Sesion no autorizada." }, { status: 401 });
+      const status = await boletaTemplateStatus(env, request.method === "POST");
+      return Response.json({ ok: true, name: BOLETA_TEMPLATE.name, status, text: BOLETA_TEMPLATE.text });
     }
 
     if (url.pathname === "/api/boletas/resend" && request.method === "POST") {
@@ -7043,9 +7135,7 @@ export default {
       const pdfProblem = boletaPdfProblem(body.pdfBase64);
       if (pdfProblem) return Response.json({ ok: false, error: pdfProblem }, { status: 400 });
       const sent = await sendBoletaToCustomer(env, { phone: row.phone, folio: row.folio, amount: row.amount, serviceMonth: row.service_month, pdfBase64: body.pdfBase64 });
-      await env.DB.prepare("UPDATE boletas SET sent_to_customer_at = ?, send_error = ? WHERE case_id = ?")
-        .bind(sent.ok ? new Date().toISOString() : null, sent.ok ? null : String(sent.error || "No se pudo enviar").slice(0, 300), caseId).run();
-      return Response.json({ ok: true, sentToCustomer: Boolean(sent.ok), sendError: sent.ok ? null : sent.error || null });
+      return Response.json({ ok: true, ...(await recordBoletaSend(env, caseId, row.folio, sent)) });
     }
 
     if (url.pathname === "/api/whatsapp/reply" && request.method === "POST") {
