@@ -218,6 +218,106 @@
     if (navBtn && !navBtn.dataset.boletasNav) deactivate();
   }, true);
 
+  // ---- Ventana "Generar boleta" (Cobranza > búsqueda rápida de un cliente) --------------------------------------------
+  // Prepara los datos del cliente (RUT desde la planilla, monto y mes), deja abrir el SII y, con el folio de la boleta
+  // emitida, la registra y la envía al WhatsApp del cliente. La emisión en el SII la hace Carlos con su sesión.
+  function closeDialog() {
+    const dialog = document.getElementById("boletas-dialog");
+    if (dialog) dialog.remove();
+    document.removeEventListener("keydown", onDialogKey);
+  }
+
+  function onDialogKey(event) { if (event.key === "Escape") closeDialog(); }
+
+  function dialogStatus(dialog, message, kind) {
+    const box = dialog.querySelector("[data-boletas-d-status]");
+    box.innerHTML = message ? '<div class="whatsapp-test-status ' + (kind || "pending") + '">' + escapeHtml(message) + "</div>" : "";
+  }
+
+  async function openBoletaDialog(info) {
+    closeDialog();
+    const phone = String((info && info.phone) || "").replace(/\D/g, "");
+    const name = String((info && info.name) || "Cliente");
+    const month = String((info && info.month) || "");
+    const startAmount = Math.round(Number(info && info.amount)) || 0;
+    if (!phone) { window.alert("Este cliente no tiene teléfono: no se puede enviar la boleta por WhatsApp."); return; }
+    const dialog = document.createElement("div");
+    dialog.id = "boletas-dialog";
+    dialog.className = "boletas-dialog-backdrop";
+    dialog.innerHTML = '<div class="boletas-dialog" role="dialog" aria-modal="true" aria-label="Generar boleta">'
+      + '<header><h2>Generar boleta</h2><button type="button" class="boletas-close" data-boletas-d-close aria-label="Cerrar">×</button></header>'
+      + '<p class="boletas-dialog-who"><strong>' + escapeHtml(name) + "</strong><small>+" + escapeHtml(phone) + (month ? " · " + escapeHtml(month) : "") + '</small><small data-boletas-d-rut>Buscando RUT en la planilla…</small></p>'
+      + '<div data-boletas-d-existing></div>'
+      + '<label class="boletas-field">Monto de la boleta (IVA incluido)<input type="text" inputmode="numeric" data-boletas-d-amount value="' + escapeHtml(startAmount || "") + '" /></label>'
+      + '<div class="boletas-copy"><button type="button" class="btn secondary small" data-boletas-d-copy-rut disabled>Copiar RUT</button>'
+      + '<button type="button" class="btn secondary small" data-boletas-d-copy-amount>Copiar monto</button>'
+      + '<a class="btn secondary small" href="' + SII_URL + '" target="_blank" rel="noopener noreferrer">Abrir SII</a></div>'
+      + '<p class="boletas-dialog-help">1) Emite la boleta en el SII con tu sesión (RUT y monto copiados arriba). 2) Escribe aquí el folio que te dio el SII. 3) Registrar y enviar.</p>'
+      + '<label class="boletas-field">N° de folio<input type="text" inputmode="numeric" data-boletas-d-folio placeholder="Folio de la boleta emitida" /></label>'
+      + '<label class="boletas-field">PDF de la boleta (opcional)<input type="file" accept="application/pdf" data-boletas-d-pdf /></label>'
+      + '<div data-boletas-d-status></div>'
+      + '<footer><button type="button" class="btn secondary" data-boletas-d-close>Cancelar</button><button type="button" class="btn" data-boletas-d-send>Registrar y enviar por WhatsApp</button></footer></div>';
+    document.body.appendChild(dialog);
+    document.addEventListener("keydown", onDialogKey);
+    dialog.addEventListener("click", async (event) => {
+      if (event.target === dialog || event.target.closest("[data-boletas-d-close]")) { closeDialog(); return; }
+      const copyRut = event.target.closest("[data-boletas-d-copy-rut]");
+      if (copyRut) { copyRut.dataset.boletasCopy = dialog.dataset.rut || ""; copyText(copyRut); return; }
+      const copyAmount = event.target.closest("[data-boletas-d-copy-amount]");
+      if (copyAmount) { copyAmount.dataset.boletasCopy = String(Math.round(Number(dialog.querySelector("[data-boletas-d-amount]").value.replace(/\D/g, "")) || 0)); copyText(copyAmount); return; }
+      const send = event.target.closest("[data-boletas-d-send]");
+      if (!send) return;
+      const amount = Math.round(Number(dialog.querySelector("[data-boletas-d-amount]").value.replace(/\D/g, "")) || 0);
+      const folio = (dialog.querySelector("[data-boletas-d-folio]").value || "").replace(/\D/g, "");
+      if (!amount) { dialogStatus(dialog, "Escribe el monto de la boleta.", "error"); return; }
+      if (!folio) { dialogStatus(dialog, "Escribe el número de folio de la boleta que emitiste en el SII.", "error"); return; }
+      const repeated = dialog.dataset.existing ? "\n\nOJO: " + dialog.dataset.existing : "";
+      if (!window.confirm("Registrar la boleta N° " + folio + " de " + name + " por " + money(amount) + " y enviarla por WhatsApp al +" + phone + "?" + repeated)) return;
+      send.disabled = true;
+      dialogStatus(dialog, "Registrando y enviando…", "pending");
+      try {
+        const pdfBase64 = await readPdf(dialog.querySelector("[data-boletas-d-pdf]").files[0]);
+        const data = await api("/api/boletas/manual", { method: "POST", headers: authHeaders(true), body: JSON.stringify({ phone, name, amount, serviceMonth: month, folio, pdfBase64 }) });
+        lastBadgeFetch = 0;
+        // Ya quedó registrada: el botón pasa a "Listo" (cerrar) para que un segundo clic no vuelva a enviar nada.
+        send.removeAttribute("data-boletas-d-send");
+        send.setAttribute("data-boletas-d-close", "");
+        send.textContent = "Listo";
+        if (data.sentToCustomer) {
+          dialogStatus(dialog, "Boleta N° " + data.folio + " registrada y enviada al cliente por WhatsApp.", "ok");
+          window.setTimeout(closeDialog, 2500);
+        } else {
+          dialogStatus(dialog, "Boleta N° " + data.folio + " registrada, pero no se pudo enviar por WhatsApp: " + (data.sendError || "error desconocido") + ". Puedes reenviarla desde Boletas > Emitidas recientes.", "error");
+        }
+      } catch (error) {
+        dialogStatus(dialog, error.message, "error");
+      }
+      send.disabled = false;
+    });
+    try {
+      const data = await api("/api/boletas/customer?phone=" + encodeURIComponent(phone) + "&name=" + encodeURIComponent(name));
+      if (!document.getElementById("boletas-dialog")) return;
+      const rutBox = dialog.querySelector("[data-boletas-d-rut]");
+      if (data.rut) {
+        dialog.dataset.rut = data.rut;
+        rutBox.textContent = "RUT " + data.rut;
+        dialog.querySelector("[data-boletas-d-copy-rut]").disabled = false;
+      } else {
+        rutBox.innerHTML = '<em class="boletas-missing">RUT no encontrado en la planilla</em>';
+      }
+      if ((data.existing || []).length) {
+        const last = data.existing[0];
+        dialog.dataset.existing = "este cliente ya tiene la boleta N° " + last.folio + " registrada (" + money(last.amount) + ").";
+        dialog.querySelector("[data-boletas-d-existing]").innerHTML = '<div class="whatsapp-test-status error">Ya hay una boleta registrada para este cliente: N° ' + escapeHtml(last.folio) + " por " + escapeHtml(money(last.amount)) + (last.service_month ? " (" + escapeHtml(last.service_month) + ")" : "") + ". Revisa que no sea la misma.</div>";
+      }
+    } catch (error) {
+      const rutBox = dialog.querySelector("[data-boletas-d-rut]");
+      if (rutBox) rutBox.innerHTML = '<em class="boletas-missing">No se pudo buscar el RUT</em>';
+    }
+  }
+
+  window.__bpgoGenerarBoleta = openBoletaDialog;
+
   window.addEventListener("resize", positionOverlay);
 
   // El contador de pendientes se consulta como máximo una vez por minuto (el observador corre en cada cambio de la pantalla).

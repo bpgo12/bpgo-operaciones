@@ -79,4 +79,15 @@ assert.ok(!/createElement\("span"\)[\s\S]{0,80}boletasBadge/.test(panel), "no de
 assert.ok(!/RUT <\/small>|RUT ' \+ rut|<small>RUT '/.test(panel), "no debe repetir el prefijo RUT");
 assert.match(fs.readFileSync(path.join(__dirname, "..", "assets", "boletas-v1.css"), "utf8"), /\[data-boletas-count\]::after/);
 
+// Botón "Generar boleta" en la búsqueda rápida de Cobranza (pedido de Carlos 2026-12-10).
+const bundle = fs.readFileSync(path.join(__dirname, "..", "assets", "index-bulk-v28.js"), "utf8");
+assert.ok(bundle.includes("window.__bpgoGenerarBoleta({phone:me.phone,name:me.customerName,amount:me.amount,month:me.billingMonth||f})"), "el resultado de la búsqueda rápida debe tener el botón Generar boleta");
+assert.ok(bundle.includes("children:`Generar boleta`})]})]}),(0,Q.jsxs)(`div`,{className:`panel billing-campaign-card`"), "el botón debe quedar dentro de las acciones de la tarjeta");
+assert.match(panel, /window\.__bpgoGenerarBoleta = openBoletaDialog/);
+assert.match(panel, /\/api\/boletas\/manual/);
+assert.match(panel, /\/api\/boletas\/customer/);
+assert.match(panel, /window\.confirm\("Registrar la boleta/, "la ventana debe confirmar antes de enviar");
+assert.match(worker, /url\.pathname === "\/api\/boletas\/manual"[\s\S]{0,200}readSession/);
+assert.match(worker, /url\.pathname === "\/api\/boletas\/customer"[\s\S]{0,200}readSession/);
+
 console.log("boletas.test.js OK");

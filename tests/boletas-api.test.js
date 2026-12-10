@@ -151,6 +151,41 @@ async function sessionToken() {
   assert.equal(issued.find((item) => item.case_id === "caso-e").send_error, null);
   assert.equal((await call("POST", "/api/boletas/resend", { caseId: "no-existe" })).status, 404);
 
+  // 7) Boleta generada desde un cliente (Cobranza > búsqueda rápida), sin caso de pago.
+  assert.equal((await call("GET", "/api/boletas/customer?phone=56944444444", null, false)).status, 401);
+  assert.equal((await call("GET", "/api/boletas/customer?phone=123")).status, 400);
+  const customer = await call("GET", "/api/boletas/customer?phone=56944444444&name=Cliente%20Cuatro%20Apellido");
+  assert.equal(customer.json.rut, "22222222-2");
+  assert.equal(customer.json.existing.length, 1, "ya tiene la boleta 4523 de la prueba anterior");
+
+  assert.equal((await call("POST", "/api/boletas/manual", { phone: "56966666666", amount: 18000 })).status, 400, "falta el folio");
+  assert.equal((await call("POST", "/api/boletas/manual", { phone: "56966666666", folio: "7001", amount: 0 })).status, 400, "monto inválido");
+  assert.equal((await call("POST", "/api/boletas/manual", { phone: "123", folio: "7001", amount: 18000 })).status, 400, "teléfono inválido");
+  assert.equal((await call("POST", "/api/boletas/manual", { phone: "56966666666", folio: "7001", amount: 18000 }, false)).status, 401);
+
+  DB.raw.prepare("INSERT INTO whatsapp_automation_cases (id, source_message_id, phone, customer_name, case_type, status, amount, decision_note, created_at) VALUES ('caso-f','m-f','56977777777','Cliente Siete','payment','approved',18000,'Pago confirmado.',?)").run(now);
+  assert.ok((await call("GET", "/api/boletas/pending")).json.pending.some((item) => item.caseId === "caso-f"));
+  graphCalls.length = 0;
+  const manual = await call("POST", "/api/boletas/manual", { phone: "56977777777", name: "Cliente Siete", amount: 18000, serviceMonth: "diciembre", folio: "N° 7002" });
+  assert.equal(manual.status, 200);
+  assert.equal(manual.json.folio, "7002");
+  assert.equal(manual.json.sentToCustomer, true);
+  assert.equal(JSON.parse(graphCalls[0].body).to, "56977777777");
+  assert.match(JSON.parse(graphCalls[0].body).text.body, /N° 7002[\s\S]*diciembre/);
+  assert.equal((await call("POST", "/api/boletas/manual", { phone: "56977777777", amount: 18000, folio: "7002" })).status, 409, "mismo folio otra vez");
+  assert.equal((await call("POST", "/api/boletas/manual", { phone: "56988888888", amount: 18000, folio: "7002" })).status, 409, "un folio no puede usarse en otro cliente");
+  assert.equal((await call("POST", "/api/boletas/issued", { caseId: "caso-f", folio: "7002" })).status, 409, "ni desde la cola de pagos");
+  assert.ok(!(await call("GET", "/api/boletas/pending")).json.pending.some((item) => item.caseId === "caso-f"), "el pago pendiente del cliente se oculta si ya se le registró boleta");
+  const listed = (await call("GET", "/api/boletas/issued")).json.issued.find((item) => item.folio === "7002");
+  assert.equal(listed.phone, "56977777777");
+  assert.ok(listed.sent_to_customer_at);
+  // Si WhatsApp falla, queda registrada y se puede reenviar con su case_id.
+  failMessages = true;
+  const failedManual = await call("POST", "/api/boletas/manual", { phone: "56977777777", amount: 20000, folio: "7003" });
+  assert.equal(failedManual.json.sentToCustomer, false);
+  failMessages = false;
+  assert.equal((await call("POST", "/api/boletas/resend", { caseId: "manual:56977777777:7003" })).json.sentToCustomer, true);
+
   fs.rmSync(tmp, { recursive: true, force: true });
   console.log("boletas-api.test.js OK");
 })().catch((error) => { console.error(error); process.exit(1); });

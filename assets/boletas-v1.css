@@ -26,3 +26,18 @@
   .boletas-page{padding:20px 16px 40px}
   .boletas-header{flex-direction:column}
 }
+.boletas-dialog-backdrop{position:fixed;inset:0;z-index:2000;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(10,30,26,.55)}
+.boletas-dialog{width:min(520px,100%);max-height:92vh;overflow:auto;background:#fff;border-radius:14px;padding:20px 22px;box-shadow:0 24px 60px rgba(0,0,0,.35)}
+.boletas-dialog header{display:flex;justify-content:space-between;align-items:center;margin-bottom:8px}
+.boletas-dialog header h2{margin:0;font-size:20px}
+.boletas-close{border:0;background:transparent;font-size:26px;line-height:1;cursor:pointer;color:#536965}
+.boletas-dialog-who{margin:0 0 12px}
+.boletas-dialog-who strong{display:block;font-size:17px}
+.boletas-dialog-who small{display:block;color:#536965;margin-top:2px}
+.boletas-field{display:flex;flex-direction:column;gap:4px;margin:12px 0 0;font-size:12px;font-weight:700;color:#294842}
+.boletas-field input[type=text]{padding:9px 10px;border:1px solid #c9d6d3;border-radius:8px;font:inherit}
+.boletas-dialog .boletas-copy{align-items:center}
+.boletas-dialog .boletas-copy a.btn{text-decoration:none}
+.boletas-dialog-help{margin:12px 0 0;padding:10px 12px;border-radius:8px;background:#f1f6f5;color:#294842;font-size:12.5px;line-height:1.45}
+.boletas-dialog footer{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+.boletas-dialog [data-boletas-d-status]{margin-top:12px}

@@ -1516,12 +1516,17 @@ function boletaPdfProblem(pdfBase64) {
   return null;
 }
 
+async function boletaFolioTaken(env, folio) {
+  return Boolean(await env.DB.prepare("SELECT 1 AS found FROM boletas WHERE folio = ? LIMIT 1").bind(folio).first());
+}
+
 async function pendingBoletas(env) {
   await ensureBoletasTable(env);
   await ensureWhatsAppAutomationTable(env);
   const rows = await env.DB.prepare(`SELECT c.id, c.phone, c.customer_name, c.reported_name, c.amount, c.service_month, c.decision_note, c.status, c.updated_at
     FROM whatsapp_automation_cases c LEFT JOIN boletas b ON b.case_id = c.id
     WHERE c.status = 'approved' AND b.id IS NULL AND c.created_at >= datetime('now', '-120 days')
+      AND NOT EXISTS (SELECT 1 FROM boletas m WHERE m.phone = c.phone AND datetime(m.created_at) >= datetime(c.created_at))
     ORDER BY c.updated_at DESC LIMIT 200`).all();
   const eligible = (rows.results || []).filter(isBoletaEligibleCase);
   const stateRow = await env.DB.prepare("SELECT data FROM app_state WHERE id = 'main'").first().catch(() => null);
@@ -6966,6 +6971,7 @@ export default {
       if (!pending) return Response.json({ ok: false, error: "Ese pago no está pendiente de boleta (ya tiene una, es Webpay o no está confirmado)." }, { status: 409 });
       const pdfProblem = boletaPdfProblem(body.pdfBase64);
       if (pdfProblem) return Response.json({ ok: false, error: pdfProblem }, { status: 400 });
+      if (await boletaFolioTaken(env, folio)) return Response.json({ ok: false, error: `El folio ${folio} ya está registrado en otra boleta.` }, { status: 409 });
       const inserted = await env.DB.prepare(`INSERT OR IGNORE INTO boletas (id, case_id, phone, customer_name, rut, amount, service_month, folio, created_by)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
         .bind(crypto.randomUUID(), caseId, pending.phone, pending.name, pending.rut, pending.amount, pending.serviceMonth, folio, String(session?.user || session?.name || "panel")).run();
@@ -6984,6 +6990,46 @@ export default {
       const rows = await env.DB.prepare(`SELECT case_id, phone, customer_name, rut, amount, service_month, folio, sent_to_customer_at, send_error, created_at
         FROM boletas ORDER BY created_at DESC LIMIT 100`).all();
       return Response.json({ ok: true, issued: rows.results || [] });
+    }
+
+    // Datos para generar una boleta desde un cliente: RUT (planilla) y boletas ya registradas de ese teléfono.
+    if (url.pathname === "/api/boletas/customer" && request.method === "GET") {
+      const session = await readSession(request, env.OPERATIONS_ADMIN_SECRET);
+      if (!session) return Response.json({ ok: false, error: "Sesion no autorizada." }, { status: 401 });
+      const phone = normalizeWhatsAppPhone(url.searchParams.get("phone"));
+      if (phone.length < 11) return Response.json({ ok: false, error: "Teléfono inválido." }, { status: 400 });
+      await ensureBoletasTable(env);
+      const sheetRows = await boletaSheetRows(env).catch(() => []);
+      const existing = await env.DB.prepare("SELECT folio, amount, service_month, sent_to_customer_at, created_at FROM boletas WHERE phone = ? ORDER BY created_at DESC LIMIT 5").bind(phone).all();
+      return Response.json({ ok: true, phone, rut: boletaRutFor(sheetRows, phone, url.searchParams.get("name")), existing: existing.results || [] });
+    }
+
+    if (url.pathname === "/api/boletas/manual" && request.method === "POST") {
+      const session = await readSession(request, env.OPERATIONS_ADMIN_SECRET);
+      if (!session) return Response.json({ ok: false, error: "Sesion no autorizada." }, { status: 401 });
+      const body = await request.json().catch(() => ({}));
+      const phone = normalizeWhatsAppPhone(body.phone);
+      const folio = String(body.folio || "").replace(/\D/g, "").slice(0, 12);
+      const amount = Math.round(Number(body.amount));
+      const name = String(body.name || "").trim().slice(0, 120) || null;
+      const serviceMonth = boletaMonthName(body.serviceMonth);
+      if (phone.length < 11) return Response.json({ ok: false, error: "Teléfono inválido." }, { status: 400 });
+      if (!folio) return Response.json({ ok: false, error: "Falta el folio de la boleta." }, { status: 400 });
+      if (!Number.isFinite(amount) || amount <= 0 || amount > 5_000_000) return Response.json({ ok: false, error: "Monto inválido." }, { status: 400 });
+      const pdfProblem = boletaPdfProblem(body.pdfBase64);
+      if (pdfProblem) return Response.json({ ok: false, error: pdfProblem }, { status: 400 });
+      await ensureBoletasTable(env);
+      if (await boletaFolioTaken(env, folio)) return Response.json({ ok: false, error: `El folio ${folio} ya está registrado en otra boleta.` }, { status: 409 });
+      const rut = boletaRutFor(await boletaSheetRows(env).catch(() => []), phone, name);
+      // case_id propio de este flujo: el mismo teléfono + folio nunca se registra dos veces (doble clic).
+      const inserted = await env.DB.prepare(`INSERT OR IGNORE INTO boletas (id, case_id, phone, customer_name, rut, amount, service_month, folio, created_by)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+        .bind(crypto.randomUUID(), `manual:${phone}:${folio}`, phone, name, rut, amount, serviceMonth, folio, String(session?.user || session?.name || "panel")).run();
+      if (!inserted.meta?.changes) return Response.json({ ok: false, error: "Esa boleta ya está registrada." }, { status: 409 });
+      const sent = await sendBoletaToCustomer(env, { phone, folio, amount, serviceMonth, pdfBase64: body.pdfBase64 });
+      await env.DB.prepare("UPDATE boletas SET sent_to_customer_at = ?, send_error = ? WHERE case_id = ?")
+        .bind(sent.ok ? new Date().toISOString() : null, sent.ok ? null : String(sent.error || "No se pudo enviar").slice(0, 300), `manual:${phone}:${folio}`).run();
+      return Response.json({ ok: true, folio, sentToCustomer: Boolean(sent.ok), sendError: sent.ok ? null : sent.error || null });
     }
 
     if (url.pathname === "/api/boletas/resend" && request.method === "POST") {
