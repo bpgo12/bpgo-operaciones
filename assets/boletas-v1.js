@@ -285,7 +285,9 @@
     if (createTemplate) {
       createTemplate.disabled = true;
       api("/api/boletas/template", { method: "POST", headers: authHeaders(true) })
-        .then((data) => { setStatus(data.status === "PENDING" ? "Plantilla enviada a Meta para su aprobación." : "Estado de la plantilla: " + data.status, data.status === "ERROR" ? "error" : "ok"); load(true); })
+        .then((data) => { const failed = data.status === "ERROR" || data.documentStatus === "ERROR";
+          const pending = data.status === "PENDING" || data.documentStatus === "PENDING";
+          setStatus(failed ? "No se pudo enviar la plantilla a Meta." : pending ? "Plantilla enviada a Meta para su aprobación." : "Las plantillas ya existen en Meta.", failed ? "error" : "ok"); load(true); })
         .catch((error) => { setStatus(error.message, "error"); createTemplate.disabled = false; });
       return;
     }
