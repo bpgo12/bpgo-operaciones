@@ -43,21 +43,14 @@
 
   function sidebarNav() { return document.querySelector(".sidebar .nav"); }
 
+  // Ya no hay pestaña "Boletas" en el menú: la boleta se genera desde Cobranza (al registrar el pago o desde la búsqueda rápida).
+  // Si quedó un botón de una versión anterior, se retira.
   function ensureButton() {
     const nav = sidebarNav();
     if (!nav) return null;
-    let btn = nav.querySelector("[data-boletas-nav]");
-    if (!btn) {
-      btn = document.createElement("button");
-      btn.type = "button";
-      btn.dataset.boletasNav = "true";
-      btn.textContent = "Boletas";
-      btn.addEventListener("click", (event) => { event.stopPropagation(); activate(); });
-    }
-    const anchor = [...nav.querySelectorAll("button")].find((item) => !item.dataset.boletasNav && item.textContent.trim().toLowerCase().endsWith("cobranza"));
-    if (anchor && anchor.nextElementSibling !== btn) anchor.insertAdjacentElement("afterend", btn);
-    else if (!anchor && !btn.isConnected) nav.appendChild(btn);
-    return btn;
+    const old = nav.querySelector("[data-boletas-nav]");
+    if (old) old.remove();
+    return nav;
   }
 
   function overlayRoot() {
@@ -67,7 +60,7 @@
     root = document.createElement("div");
     root.id = "boletas-overlay";
     root.hidden = true;
-    root.innerHTML = '<div class="boletas-page"><header class="boletas-header"><div><p class="eyebrow">Facturación</p><h1>Boletas</h1><p>Pagos por transferencia y CajaVecina ya confirmados que aún no tienen boleta. Emite la boleta en el SII con tu sesión, registra el folio acá y el cliente la recibe por WhatsApp.</p></div><div class="boletas-header-actions"><a class="btn secondary" href="' + SII_URL + '" target="_blank" rel="noopener noreferrer">Abrir SII</a><button type="button" class="btn secondary" data-boletas-refresh>Actualizar</button></div></header><div data-boletas-status></div><div data-boletas-template></div><h2 class="boletas-section">Pendientes de boleta</h2><div data-boletas-pending></div><h2 class="boletas-section">Emitidas recientes</h2><div data-boletas-issued></div></div>';
+    root.innerHTML = '<div class="boletas-page"><header class="boletas-header"><div><p class="eyebrow">Facturación</p><h1>Boletas emitidas</h1><p>Estado de entrega de las boletas enviadas por WhatsApp. Las boletas nuevas se generan desde Cobranza, al registrar un pago o desde la búsqueda de un cliente.</p></div><div class="boletas-header-actions"><button type="button" class="btn" data-boletas-close>Volver a Cobranza</button><a class="btn secondary" href="' + SII_URL + '" target="_blank" rel="noopener noreferrer">Abrir SII</a><button type="button" class="btn secondary" data-boletas-refresh>Actualizar</button></div></header><div data-boletas-status></div><div data-boletas-template></div><h2 class="boletas-section">Pendientes de boleta</h2><div data-boletas-pending></div><h2 class="boletas-section">Emitidas recientes</h2><div data-boletas-issued></div></div>';
     document.body.appendChild(root);
     root.querySelector("[data-boletas-refresh]").addEventListener("click", () => load());
     return root;
@@ -296,8 +289,9 @@
     if (register) { registerBoleta(register); return; }
     const resend = event.target.closest("[data-boletas-resend]");
     if (resend) { resendBoleta(resend); return; }
+    if (event.target.closest("[data-boletas-close]")) { deactivate(); return; }
     const navBtn = event.target.closest(".sidebar .nav button");
-    if (navBtn && !navBtn.dataset.boletasNav) deactivate();
+    if (navBtn) deactivate();
   }, true);
 
   // ---- Ventana "Generar boleta" (Cobranza > búsqueda rápida de un cliente) --------------------------------------------
@@ -338,11 +332,12 @@
       + '<label class="boletas-field">N° de folio<input type="text" inputmode="numeric" data-boletas-d-folio placeholder="Folio de la boleta emitida" /></label>'
       + '<label class="boletas-field">PDF de la boleta (opcional)<input type="file" accept="application/pdf" data-boletas-d-pdf /></label>'
       + '<div data-boletas-d-status></div>'
-      + '<footer><button type="button" class="btn secondary" data-boletas-d-close>Cancelar</button><button type="button" class="btn" data-boletas-d-send>Registrar y enviar por WhatsApp</button></footer></div>';
+      + '<footer><button type="button" class="btn secondary" data-boletas-d-list>Ver boletas emitidas</button><button type="button" class="btn secondary" data-boletas-d-close>Cancelar</button><button type="button" class="btn" data-boletas-d-send>Registrar y enviar por WhatsApp</button></footer></div>';
     document.body.appendChild(dialog);
     document.addEventListener("keydown", onDialogKey);
     dialog.addEventListener("click", async (event) => {
       if (event.target === dialog || event.target.closest("[data-boletas-d-close]")) { closeDialog(); return; }
+      if (event.target.closest("[data-boletas-d-list]")) { closeDialog(); activate(); return; }
       const copyRut = event.target.closest("[data-boletas-d-copy-rut]");
       if (copyRut) { copyRut.dataset.boletasCopy = dialog.dataset.rut || ""; copyText(copyRut); return; }
       const copyAmount = event.target.closest("[data-boletas-d-copy-amount]");
@@ -402,14 +397,19 @@
 
   window.__bpgoGenerarBoleta = openBoletaDialog;
 
-  window.addEventListener("resize", positionOverlay);
+  // Cobranza llama a esto cuando el pago ya quedó registrado en la plataforma Y marcado en la planilla: pregunta si se genera la boleta.
+  window.__bpgoOfferBoleta = function offerBoleta(info) {
+    const phone = String((info && info.phone) || "").replace(/\D/g, "");
+    if (!phone) return;
+    const amount = Math.round(Number(info && info.amount)) || 0;
+    // Pequeña espera para que Cobranza alcance a mostrar "Pago confirmado y sincronizado" antes de abrir la pregunta.
+    window.setTimeout(() => {
+      const question = "Registro exitoso en la planilla.\n\n¿Generamos la boleta de " + String((info && info.name) || "este cliente") + (amount ? " por " + money(amount) : "") + "?";
+      if (window.confirm(question)) window.__bpgoGenerarBoleta(info);
+    }, 400);
+  };
 
-  // El contador de pendientes se consulta como máximo una vez por minuto (el observador corre en cada cambio de la pantalla).
-  function refreshBadge() {
-    if (Date.now() - lastBadgeFetch < 60000 || !localStorage.getItem("bpgo-operaciones-session")) return;
-    lastBadgeFetch = Date.now();
-    api("/api/boletas/pending").then((data) => updateBadge((data.pending || []).length)).catch(() => null);
-  }
+  window.addEventListener("resize", positionOverlay);
 
   function refresh() {
     const button = ensureButton();
@@ -423,8 +423,6 @@
     if (active) {
       const root = document.getElementById("boletas-overlay");
       if (!root || root.hidden) activate(); else positionOverlay();
-    } else {
-      refreshBadge();
     }
   }
 
