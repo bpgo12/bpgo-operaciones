@@ -73,7 +73,11 @@ assert.match(panel, /\/api\/boletas\/issued/);
 assert.match(panel, /\/api\/boletas\/resend/);
 
 // Pantalla (caso real 2026-12-10): la barra superior fija tapaba el encabezado, el contador se pegaba al título ("Boletas3") y salía "RUT RUT".
-assert.match(panel, /getElementById\("bpgo-os-commandbar"\)/, "el panel debe empezar debajo de la barra superior de la app");
+// La página cubre todo el costado derecho y queda por encima de la barra superior pegajosa (z-index 90): no se calcula su altura.
+const css = fs.readFileSync(path.join(__dirname, "..", "assets", "boletas-v1.css"), "utf8");
+assert.match(panel, /root\.style\.top = "0"/);
+assert.ok(!/getBoundingClientRect\(\)\.bottom/.test(panel), "no depender de la posición de la barra superior (cambia con scroll y zoom)");
+assert.match(css, /#boletas-overlay\{[^}]*z-index:95/, "por encima de la barra superior (90)");
 assert.match(panel, /dataset\.boletasCount/, "el contador va en un atributo, no dentro del texto del botón");
 assert.ok(!/createElement\("span"\)[\s\S]{0,80}boletasBadge/.test(panel), "no debe haber un elemento contador dentro del botón");
 assert.ok(!/RUT <\/small>|RUT ' \+ rut|<small>RUT '/.test(panel), "no debe repetir el prefijo RUT");

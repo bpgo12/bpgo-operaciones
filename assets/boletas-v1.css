@@ -1,4 +1,4 @@
-#boletas-overlay{position:fixed;top:0;right:0;bottom:0;background:#f4f7f6;z-index:40;overflow:auto}
+#boletas-overlay{position:fixed;top:0;right:0;bottom:0;background:#f4f7f6;z-index:95;overflow:auto}
 #boletas-overlay[hidden]{display:none}
 .boletas-page{max-width:960px;margin:0 auto;padding:32px 28px 60px}
 .boletas-header{display:flex;align-items:flex-start;justify-content:space-between;gap:16px;margin-bottom:22px}

@@ -77,9 +77,10 @@
     const root = document.getElementById("boletas-overlay");
     const sidebar = document.querySelector(".sidebar");
     if (root && sidebar) root.style.left = sidebar.getBoundingClientRect().width + "px";
-    // La barra superior de la app (#bpgo-os-commandbar) es fija y quedaba por encima, tapando el encabezado de la página.
-    const bar = document.getElementById("bpgo-os-commandbar");
-    if (root) root.style.top = bar ? Math.max(0, Math.round(bar.getBoundingClientRect().bottom)) + "px" : "0";
+    // La página cubre todo el costado derecho (también la barra superior de la app, #bpgo-os-commandbar, que es pegajosa y
+    // cambia de posición según el scroll o el zoom): antes se calculaba su altura al abrir y, con otro scroll o zoom, dejaba
+    // asomar la pantalla de Cobranza por arriba ("Pagos pendientes" encima de Boletas).
+    if (root) root.style.top = "0";
   }
 
   function setActiveNav(isActive) {
