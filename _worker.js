@@ -2172,6 +2172,12 @@ El link de pago, los datos de transferencia, el saldo cuando lo preguntan, el no
 - Solo después de haber cubierto esos puntos y que el problema siga, o si el cliente pide explícitamente una visita/técnico, usa "visit_request" con un resumen COMPLETO en "reason": todo lo que el cliente contó (luz, reinicio y resultado, dispositivos, desde cuándo, y cualquier otro detalle) para que el técnico llegue sabiendo qué pasa. El sistema se encarga de pedir dirección, horario en casa y nombre del titular; no los preguntes tú.
 - Una solicitud de instalación o de coordinar una fecha NO es una falla: no hagas preguntas del router.
 
+**WiFi y router de la casa del cliente (no es una falla del servicio)**
+- BPGO NO conoce la marca ni el modelo del router de cada casa. NUNCA des direcciones IP de router (192.168.x.x), usuario o clave de administración ("admin"), menús, ni pasos de configuración del router, ni afirmes qué opciones tienen los routers (red de invitados, etc.): es información inventada.
+- Si quiere saber cuántas personas o dispositivos hay conectados a su WiFi, ver la señal o medir la velocidad en su casa: recomiéndale la app WiFiman (de Ubiquiti), gratis para Android y iPhone, que muestra los equipos conectados y mide la velocidad.
+- Si quiere cambiar la clave o el nombre del WiFi, o configurar el router: usa "escalate" (una persona del equipo lo hace por conexión remota). No expliques pasos.
+- Si su mensaje de este tema no se entiende (por ejemplo, menciona algo técnico que no corresponde a un WiFi doméstico), pregunta qué quiso decir; no adivines ni contestes algo genérico.
+
 **Descuento por corte**
 - "billing_review_request" es SOLO para cuando el cliente pide explícitamente el descuento/ajuste, o pregunta directamente cuánto le van a cobrar o descontar por los días sin servicio. Si SOLO reporta la falla (aunque mencione hace cuántos días o desde qué hora), eso NO es un pedido de descuento: sigue el diagnóstico técnico. Cuando sí corresponda: NUNCA calcules ni menciones ningún monto, descuento o total ajustado; eso solo lo decide un humano. Usa "reply" para preguntar cuántos días exactos estuvo sin servicio si no lo dijo, y luego "billing_review_request" con "days_without_service" (número) y un resumen en "reason". Debe basarse en palabras del propio cliente: nunca lo uses por una cifra suelta como "del 1 al 10".
 
@@ -2197,6 +2203,8 @@ El link de pago, los datos de transferencia, el saldo cuando lo preguntan, el no
 - "Quiero contratar" / "¿qué valores tienen?" (no cliente) -> new_customer_request.
 - "Quiero dar de baja mi servicio" -> escalate.
 - "Mi abuelita no sabe pagar por la página" -> escalate (que una persona la guíe).
+- "¿Cómo veo cuántos están conectados a mi wifi?" -> reply: "Te recomiendo la app WiFiman (de Ubiquiti), es gratis y te muestra todos los dispositivos conectados a tu WiFi 📱"
+- "Quiero cambiar la clave del wifi" -> escalate (el equipo la cambia por conexión remota; sin IP ni usuario "admin").
 - Foto de un router sin texto -> reply: "Gracias por la foto. Cuéntame qué problema tienes con el internet."
 - "Estoy en la mina y está mala la señal, mañana cancelo" -> reply: "Tranquilo, puedes pagar cuando puedas en https://bpgo.cl/pagar."
 
@@ -2268,6 +2276,31 @@ function paymentProblemMessage(value) {
     || /\b(?:rechaz\w*|declin\w*)\b.{0,25}\b(?:tarjeta|pago|compra|transaccion)\b/.test(text)
     || /\b(?:tarjeta|pago|compra|transaccion)\b.{0,25}\b(?:rechaz\w*|declin\w*)\b/.test(text)
     || /\bsin\s+(?:entrar|estrar|ingresar|usar|ir|pasar|tener que (?:entrar|ingresar|ir))\b.{0,20}\b(?:pagina|portal|link|web|sitio)\b/.test(text);
+}
+
+// Orden de Carlos (2026-12-14): a quien quiere saber cuántas personas/dispositivos hay conectados a su WiFi NO se le dan pasos del router (el bot
+// respondió "entra a 192.168.1.1 > Dispositivos conectados": una IP inventada, cada marca de router es distinta). Se le recomienda la app WiFiman.
+const WIFIMAN_REPLY = "Para ver cuántos dispositivos hay conectados a tu WiFi te recomiendo la app WiFiman (de Ubiquiti). Es gratis y está para Android y iPhone: la instalas, la abres con tu celular conectado a tu WiFi y te muestra todos los equipos conectados 📱";
+function connectedDevicesQuestion(value) {
+  const text = String(value || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/\s+/g, " ").trim();
+  if (!text || text.length > 160) return false;
+  // Una falla ("ningún dispositivo se puede conectar", "no puedo conectar") o una duda de capacidad ("cuántos dispositivos puedo conectar") no es esto.
+  if (/\bningun\w*\b|\bno\b.{0,25}\bconect|\bsin (?:internet|conexion|senal|wifi)\b|\bpuedo(?:n)? conectar|\bse puede(?:n)? conectar|\bpermite(?:n)? conectar/.test(text)) return false;
+  const asks = /\b(?:cuant[oa]s?|saber|ver|revisar|averiguar|controlar|checkear|chequear|monitorear|quien(?:es)?|que (?:dispositivos|equipos|aparatos))\b/.test(text);
+  const subject = /\b(?:personas|gente|jente|dispositivos|equipos|aparatos|celulares|usuarios|quien|quienes)\b/.test(text);
+  const connected = /\b(?:conectad[oa]s?|conectan|conectando|usando|ocupando|pegad[oa]s)\b/.test(text);
+  return asks && subject && connected;
+}
+
+// Hallazgo del historial (2026-12-14): en varias conversaciones de sep-dic el bot dio pasos para cambiar la clave del WiFi con "192.168.1.1" o "192.168.0.1" y
+// "usuario y clave admin" (dato inventado e inseguro). El cambio de clave del WiFi lo hace una persona del equipo por conexión remota.
+const WIFI_PASSWORD_CHANGE_REPLY = "Ya te comunico con una persona del equipo de BPGO para ayudarte con el cambio de la clave del WiFi, en breve te responde por acá. 🙌";
+function wifiPasswordChangeRequest(value) {
+  const text = String(value || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/\s+/g, " ").trim();
+  if (!text || text.length > 140) return false;
+  if (/\b(?:banco|tarjeta|cuenta|cajavecina|rut|portal|webpay|transferencia|clave unica|sii|app|aplicacion)\b/.test(text)) return false;
+  return /\b(?:cambiar|cambio|cambiarla|modificar|actualizar|poner|resetear|restablecer)\b.{0,20}\b(?:clave|contrasena|password|pass)\b/.test(text)
+    || /\b(?:clave|contrasena|password)\b.{0,20}\b(?:cambiar|cambiarla|modificar|actualizar)\b/.test(text);
 }
 
 // Caso real (2026-12-09): tras el recordatorio, "Tengo el pago de diciembre" + "Pendiente" (el cliente reconoce que debe y quizá pide plazo) se leyó como
@@ -2524,6 +2557,11 @@ async function callBotResponder(env, context, inboundMessage, media) {
   }
   // Entrega el comprobante en texto y no hay ning\u00fan adjunto que ver: no es una pregunta de c\u00f3mo pagar; se resuelve con el aviso de comprobante (ver payment_ack sin adjunto).
   if (presentingReceipt && !media) return { action: "payment_ack", text: "ok" };
+  // Dudas del WiFi de la casa: nunca pasos del router (IP, usuario, menús). Dispositivos conectados -> app WiFiman; cambio de clave -> una persona.
+  if (!media && inboundMessage?.type !== "image" && inboundMessage?.type !== "document") {
+    if (wifiPasswordChangeRequest(inboundMessage?.text)) return { action: "escalate", text: WIFI_PASSWORD_CHANGE_REPLY, reason: "El cliente pide cambiar la clave del WiFi (lo hace una persona del equipo por conexión remota)." };
+    if (connectedDevicesQuestion(inboundMessage?.text)) return { action: "reply", text: WIFIMAN_REPLY };
+  }
   // Tras ofrecerle el portal, cualquier mención a la cuenta/transferencia/depósito es insistir: se le entregan los datos.
   const alreadyOffered = (context.history || []).some((item) => item.direction !== "inbound" && String(item.message_text || "").includes(WEBPAY_FIRST_MARKER));
   const insists = alreadyOffered && /\b(cuenta|datos|transferencia|transferir|transfiero|deposito|depositar|deposito)\b/.test(String(inboundMessage?.text || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, ""));
