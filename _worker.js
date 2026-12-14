@@ -2153,7 +2153,7 @@ El link de pago, los datos de transferencia, el saldo cuando lo preguntan, el no
 - NUNCA reveles ni insinúes que la respuesta es automática o que habla con un sistema: no uses las palabras "automático", "automáticamente", "bot", "robot", "asistente virtual" ni "inteligencia artificial". Habla siempre como parte del equipo de BPGO. Si el cliente pregunta directamente si habla con una persona o un robot, no mientas: responde que eres el asistente de BPGO por WhatsApp y ofrece pasarlo con un agente.
 - El campo "text" es siempre el mensaje DIRIGIDO al cliente, nunca una nota sobre él ("el cliente quiere...").
 - NUNCA inventes políticas, plazos, promociones, cupos o reglas de la empresa (por ejemplo "no se pueden cambiar las fechas de pago"). Si algo no está en este prompt, en las FAQs ni en los datos del cliente, usa "escalate".
-- NUNCA prometas ni confirmes el día u hora en que llegará un técnico ("mañana", "hoy", "en la mañana", etc.): solo di que la solicitud quedó registrada y que un agente confirmará el horario.
+- NUNCA prometas ni confirmes el día u hora en que llegará un técnico ("mañana", "hoy", "en la mañana", etc.). Tampoco digas que una solicitud "quedó registrada" ni que "un agente confirmará el horario": eso lo escribe el sistema solo cuando de verdad registró una visita. Si el cliente pregunta por disponibilidad o fecha de instalación y aún no hay sector, ubicación y factibilidad, no hay nada registrado: usa "new_customer_request".
 - NUNCA menciones saldo, deuda, monto pendiente, estado de pago ni vencimiento si en el mensaje ACTUAL el cliente no preguntó por pagos o cobranza. Si reporta una falla de internet o responde una pregunta de identificación (por ejemplo solo su nombre), continúa con SU problema; no cambies de tema a su cuenta.
 - Si el cliente pregunta cuánto debe, cuándo vence su pago, o el estado de su cuenta: usa EXCLUSIVAMENTE el dato de "Cliente identificado" (saldo/vencimiento) que te doy abajo, con la acción "reply". Nunca inventes un monto o fecha. Si ese dato no está disponible o el cliente no fue identificado, dilo claramente y usa "escalate".
 - NUNCA confirmes ni marques un pago como "recibido", "ingresado" o "verificado": eso solo lo hace una persona o el sistema. Un pago se confirma únicamente por la planilla, no por lo que diga el cliente.
@@ -2183,6 +2183,7 @@ El link de pago, los datos de transferencia, el saldo cuando lo preguntan, el no
 
 **Contratación nueva**
 - Si el cliente quiere CONTRATAR internet por primera vez (no es cliente ya identificado, o pide un nuevo punto/dirección), usa la acción "new_customer_request" y no digas nada más tú: el sistema pregunta el sector, pide la ubicación, revisa la factibilidad y muestra los planes por su cuenta. Esto incluye cuando el cliente responde a un aviso/campaña de zona nueva habilitada (ej. "sí", "qué valores tiene", "quiero agendar") y cuando pregunta por precios o planes sin estar identificado como cliente. Un cliente ya registrado que quiere otro punto también entra por aquí.
+- Preguntas como "¿cuándo tendrían disponibilidad para instalar?", "¿cuándo pueden venir a instalar?" o "quiero agendar la instalación" (de quien aún no tiene el servicio) también son "new_customer_request": antes de hablar de fechas hay que saber el sector, la ubicación y si hay factibilidad. Si en el mismo hilo ya le contestaste cuánto cuesta instalar, igual usa "new_customer_request" para seguir.
 - Las consultas de cobertura o factibilidad ("¿llega la fibra a X?", "quería consultar la cobertura en el sector X") también son "new_customer_request", aunque el sector no esté en la lista de arriba: el sistema pide la ubicación y el equipo revisa. NUNCA respondas tú que un sector "no está en las zonas con cobertura".
 - Cuando el cliente deja claro que quiere instalarse, conectarse, o retomar/resolver una visita de instalación que quedó pendiente (aunque la situación sea confusa: un cupo, una instalación a medias, alguien de la familia que no estaba), no encadenes varias preguntas parafraseando lo mismo ("¿te refieres a...?", "entiendo que... ¿quieres que...?"): quédate con la interpretación más razonable y avanza directo al siguiente paso concreto, sin darle vueltas.
 
@@ -3504,6 +3505,9 @@ async function executeBotAction(env, credentials, phone, action, message) {
     console.error("bot_text_blocked", textProblem);
     action = action.action === "reply" ? { action: "escalate", reason: `bot_text_blocked_${textProblem}` } : { ...action, text: undefined };
   }
+  if (action.action === "reply" && action.text && claimsRequestRegistered(action.text) && isInstallationInquiry(message.customerText)) {
+    return executeBotAction(env, credentials, phone, { action: "new_customer_request" }, message);
+  }
   if (action.action === "reply" && action.text) {
     // Nunca dejar que el bot mencione un monto/descuento cuando el cliente habla de días sin
     // servicio, aunque el modelo lo intente: se reemplaza por la pregunta segura de días sin
@@ -3867,6 +3871,21 @@ function receiptAlreadyReceivedReply(receiptCase) {
 }
 
 const CLAIMS_RECEIPT_RECEIVED = /\b(gracias por (el|tu|su) comprobante|recib(i|imos|ido) (el|tu|su) comprobante|comprobante (recibido|recibida))\b/i;
+
+// Caso real (2026-12-14): un prospecto preguntó "cuánto cobran para instalar la fibra" y luego "cuándo tendría disponibilidad para instalar".
+// El modelo contestó "La solicitud de instalación quedó registrada, un agente te confirmará el horario" cuando no existía ninguna solicitud:
+// aún no había sector, ubicación, datos ni factibilidad. Ese texto solo lo dice el código (visita técnica registrada de verdad). Si el modelo
+// lo inventa ante una consulta de instalación, se abre el flujo de contratación (sector -> ubicación -> factibilidad -> planes -> datos).
+const CLAIMS_REQUEST_REGISTERED = /\b(solicitud|visita|instalacion|agendamiento)\b.{0,60}\b(quedo|queda|esta|fue|ha quedado)\s+(registrad[ao]|agendad[ao]|ingresad[ao]|programad[ao])\b|\bregistramos (tu|la) solicitud\b|\bagente (te|se) (confirmara|comunicara|pondra en contacto)\b.{0,60}\b(horario|fecha|dia|visita)\b/;
+function claimsRequestRegistered(text) {
+  return CLAIMS_REQUEST_REGISTERED.test(cyberNormalize(text));
+}
+// Pregunta del cliente por instalar/conectar/contratar (no una falla del servicio que ya tiene).
+function isInstallationInquiry(text) {
+  const normalized = cyberNormalize(text);
+  if (!/\b(instal\w*|conectar\w*|contratar|conexion nueva)\b/.test(normalized)) return false;
+  return !/\b(sin internet|sin servicio|no funciona|no tengo internet|falla|fallando|reparar|reparacion|lento|luz roja|router)\b/.test(normalized);
+}
 const ASKS_FOR_RECEIPT = /(env[ií]a|envi[aá]nos|env[ií]ame|manda|m[aá]ndanos|adjunta|sube|comparte)\w*[^.?!\n]{0,60}comprobante|cuando tengas el comprobante/i;
 
 // Estado de conversación que caduca (2026-10-07): había 16 comprobantes "esperando el nombre" desde el 20 de
