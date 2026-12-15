@@ -121,7 +121,7 @@ assert.match(worker, /deferLatePayers: chileDateParts\(\)\.day < 20/);
 // El secreto solo rige antes del día 20 y tolera BOM, saltos de línea, JSON y números con formato.
 const ctx2 = { Set, String, Number, Array, JSON };
 vm.createContext(ctx2);
-vm.runInContext(`${functionSource("billingDeferredPhoneKeys")}; this.f = billingDeferredPhoneKeys;`, ctx2);
+vm.runInContext(`${functionSource("billingOtherDatePhoneKeys")}\n${functionSource("billingDeferredPhoneKeys")}; this.f = billingDeferredPhoneKeys;`, ctx2);
 assert.deepEqual(Array.from(ctx2.f({ BILLING_DEFER_PHONES: "﻿9 1234 5700;912345702\r\n" }, 9)).sort(), ["12345700", "12345702"]);
 assert.deepEqual(Array.from(ctx2.f({ BILLING_DEFER_PHONES: '["912345700"]' }, 19)), ["12345700"]);
 assert.equal(ctx2.f({ BILLING_DEFER_PHONES: "912345700" }, 20).size, 0);

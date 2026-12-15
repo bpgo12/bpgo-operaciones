@@ -1016,7 +1016,9 @@ async function buildBotContext(env, phone, fallbackName) {
   const pendingReceipt = await env.DB.prepare(`SELECT 1 AS found FROM whatsapp_automation_cases
     WHERE phone=? AND case_type='payment' AND status IN ('suggested','reviewing')
     AND created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-3 days') LIMIT 1`).bind(phone).first();
-  return { history, customer, faq, hasPendingReceipt: Boolean(pendingReceipt) };
+  // Cliente con otra fecha de pago (marcado de color en la planilla, lista BILLING_DEFER_PHONES): al resto se le dice "del 1 al 10".
+  const otherPaymentDate = billingOtherDatePhoneKeys(env).has(String(phone || "").replace(/\D/g, "").slice(-8));
+  return { history, customer, faq, hasPendingReceipt: Boolean(pendingReceipt), otherPaymentDate };
 }
 
 async function fetchWhatsAppMediaBytes(credentials, mediaId) {
@@ -2137,6 +2139,7 @@ const BOT_SYSTEM_PROMPT = `Eres el asistente de WhatsApp de BPGO (Consultora y S
 - BPGO provee ÚNICAMENTE internet por fibra óptica; NO vende TV. Si preguntan si los planes incluyen TV, dilo claro y amable: son solo de internet y para ver contenido pueden usar plataformas de streaming legales. Si un cliente ya instalado dice que su TV o aplicación no funciona, primero revisa si hay problema de internet (luces del router, reinicio); si el internet funciona, explica que el contenido de TV por aplicaciones es externo a BPGO. Nunca recomiendes ni des soporte a servicios IPTV no regularizados.
 - Sectores con cobertura: Cayucupil, Peleco, Lanalhue, Trangilboro, Llenquehue, Tres Sauces, Los Aromos, La Curva, Fundo Anique, Rucañire, Huechicura y cercanos. Hay dos tarifarios según el sector: NUNCA cotices un plan, velocidad o precio de memoria.
 - Política de pago de la INSTALACIÓN (única versión válida, nunca la contradigas ni la inventes distinta): el costo de instalación ($25.000) más el mes de servicio por adelantado, calculado proporcional a los días que resten del mes, se pagan AL MOMENTO DE LA INSTALACIÓN. NUNCA se cobran en la boleta ni se difieren al primer mes de servicio. Si dudas de cualquier otro detalle de cómo se cobra una instalación, usa "escalate" en vez de inventar.
+- FECHA DE PAGO: el servicio se paga por adelantado y la fecha de pago es SIEMPRE entre el 1 y el 10 de cada mes. Es la única fecha que puedes decir. Excepción: si en "Cliente identificado" figura "fecha de pago acordada aparte", a ese cliente NO le digas del 1 al 10 ni le confirmes ninguna fecha: usa "escalate". Si un cliente que ya pagó este mes pregunta cuándo corresponde el otro pago, es el del mes siguiente (también del 1 al 10); nunca le preguntes "¿a qué otro pago te refieres?".
 - El medio de pago PREFERIDO es el portal con tarjeta de débito o crédito (https://bpgo.cl/pagar), el único link oficial. Cuando el cliente diga que va a pagar por transferencia o depósito, o pregunte cómo pagar, ofrécele primero el portal; los datos bancarios los entrega el sistema solo si insiste o no puede usar tarjeta (nunca los inventes). Al recordar o confirmar un pago pendiente, menciona el portal.
 - BPGO SÍ recibe pagos por transferencia bancaria y CajaVecina además del portal. NUNCA digas que "no se puede realizar transferencia" ni que el único medio es el portal. Si el cliente no puede pagar por el portal porque no tiene banca en línea ni tarjeta, el sistema le entrega por código la opción de efectivo en CajaVecina con los datos de la cuenta: no lo escales ni le repitas el link. Si tiene otra dificultad para pagar (no entiende el portal, es adulto mayor), no insistas con el mismo link: usa "escalate" para que una persona lo guíe.
 - La campaña/promoción Cyber ya TERMINÓ. NUNCA la menciones, ni ofrezcas agendar un cambio de plan promocional, ni preguntes "para el próximo 15 o prefieres otra fecha para la promoción", aunque aparezca en el historial. Si el cliente pregunta por esa oferta, di que ya no está disponible y usa "escalate" si insiste.
@@ -2314,6 +2317,23 @@ function customerStatesPaymentPending(value) {
   if (/\bno\b.{0,15}\bpendientes?\b/.test(text) || /\bpendientes?\b.{0,10}\bno\b/.test(text)) return false;
   return /\b(tengo|tenemos|me queda|queda|quedo|sigue)\b.{0,40}\bpendientes?\b/.test(text)
     || /\b(pago|pagos|mensualidad|cuenta|mes)\b.{0,25}\bpendientes?\b/.test(text);
+}
+
+// Fecha de pago (2026-12-15, pedido de Carlos): el servicio se paga por adelantado y la fecha es SIEMPRE del 1 al 10 de cada mes. Caso real:
+// una clienta con el mes pagado preguntó "cuándo me corresponde el otro pago" y el bot contestó "¿a qué otro pago te refieres?". La única excepción
+// son los clientes marcados de color en la planilla (secreto BILLING_DEFER_PHONES, con otra fecha de pago): a ellos el bot nunca les dice "del 1 al 10"
+// ni inventa otra fecha, los atiende una persona. Solo preguntas ("cuándo toca pagar", "cuál es la fecha de pago"), no afirmaciones ("yo pago los 24").
+const PAYMENT_DATE_REPLY = "El servicio se paga por adelantado: la fecha de pago es siempre entre el 1 y el 10 de cada mes 🙌 Si este mes ya figura pagado, el próximo pago corresponde al mes siguiente, también entre el 1 y el 10.";
+function paymentDateQuestion(value) {
+  const text = String(value || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/\s+/g, " ").trim();
+  if (!text || text.length > 140 || /\d/.test(text)) return false;
+  if (/\b(comprobante|adjunto|transferi|deposite|ya pague|ya cancele|descuento|cort\w*|suspen\w*|reconect\w*|sin internet|sin servicio|deuda|saldo|cuanto|cambi\w*|quiero|necesito|recuerd\w*|boleta|yo pago|nosotros pagamos|tengo fecha)\b/.test(text)) return false;
+  return /\bcuando\b.{0,25}\b(corresponde|toca|debo|debemos|tengo que|tenemos que|hay que|se debe|se paga|puedo|vence\w*)\b.{0,30}\b(pago|pagar|pagos|mensualidad|cuota)\b/.test(text)
+    || /\bcuando\b.{0,20}\b(pago|pagar|pagos)\b.{0,25}\b(corresponde|toca|vence\w*|es|seria|debo|hay que)\b/.test(text)
+    || /\bcuando\b.{0,10}\b(es|son|seria|sera)\b.{0,15}\b(mi |la |las |el )?(fecha|fechas|dia|plazo)s? (de|para) (pago|pagar|pagos)\b/.test(text)
+    || /\b(cual|cuales|que|en que|q)\b.{0,12}\b(fecha|dia|plazo)s?\b.{0,25}\b(pag\w*|vencimiento|vence)\b/.test(text)
+    || /\b(saber|decir|decirme|indicar|enviar|informar|confirmar|mandar)\b.{0,25}\bla fecha de (pago|vencimiento)\b/.test(text)
+    || /\bhasta cuando\b.{0,30}\b(pagar|pago|fecha de pago|plazo para pagar)\b/.test(text);
 }
 
 // Caso real (2026-12-09): un cliente existente escribió "si cancelo y me cambio al internet básico solo para el celular" (bajar de plan). El bot lo leyó
@@ -2583,6 +2603,11 @@ async function callBotResponder(env, context, inboundMessage, media) {
   if (inboundMessage?.type !== "image" && inboundMessage?.type !== "document" && !alreadyPaidClaim && customerStatesPaymentPending(inboundBurstText(context.history, inboundMessage?.text))) {
     return { action: "escalate", text: "Ya te comunico con un agente de BPGO, en breve te responde por acá. 🙌", reason: "El cliente indica que tiene el pago pendiente (posible aviso de plazo o fecha de pago): lo resuelve una persona." };
   }
+  // "¿Cuándo me corresponde pagar?": del 1 al 10 para todos, salvo los clientes con otra fecha acordada (esos los ve una persona).
+  if (!media && inboundMessage?.type !== "image" && inboundMessage?.type !== "document" && !alreadyPaidClaim && paymentDateQuestion(inboundMessage?.text)) {
+    if (context.otherPaymentDate) return { action: "escalate", text: "Ya te comunico con un agente de BPGO, en breve te responde por acá. 🙌", reason: "El cliente tiene otra fecha de pago (marcado en la planilla) y pregunta por ella: la confirma una persona." };
+    return { action: "reply", text: PAYMENT_DATE_REPLY };
+  }
   if (isPaymentLinkRequest(inboundMessage?.text)) return { action: "reply", text: PAYMENT_PORTAL_REPLY };
   if (isPaidQuickReply(inboundMessage?.text)) return { action: "reply", text: context.hasPendingReceipt
     ? "Tu comprobante ya está en revisión."
@@ -2621,6 +2646,7 @@ async function callBotResponder(env, context, inboundMessage, media) {
     const billingTopic = mentionsBillingTopic(inboundMessage?.text);
     const details = [
       context.customer.address ? `dirección ${context.customer.address}` : null,
+      context.otherPaymentDate ? "fecha de pago acordada aparte: NO le digas que paga del 1 al 10 ni le confirmes otra fecha, usa escalate si pregunta por ella" : null,
       !billingTopic ? "datos de cobranza omitidos: el cliente no consultó por pagos, NO menciones saldo, deuda ni estado de pago"
         : context.customer.billingAuthoritative && balanceText ? `saldo registrado ${balanceText}` : "saldo no disponible para confirmación automática",
       billingTopic && context.customer.paymentStatus ? `estado ${context.customer.paymentStatus}` : null,
@@ -4955,14 +4981,17 @@ const BILLING_CUT_PATTERN = /CORTAD|CORTE|SUSPEND|INACTIV|RETIRAD|DE BAJA/;
 const BILLING_HARD_CUT_PATTERN = /CORTAD|CORTE|INACTIV|RETIRAD|DE BAJA/;
 // Teléfonos (secreto BILLING_DEFER_PHONES: JSON o separados por ; , o salto de línea) de clientes con otra fecha de pago. Se comparan por los
 // últimos 8 dígitos. Solo se aplican al envío MANUAL antes del día 20; la cobranza automática del 20 en adelante los incluye normalmente.
-function billingDeferredPhoneKeys(env, day) {
-  if (!(Number(day) < 20)) return new Set();
+function billingOtherDatePhoneKeys(env) {
   const raw = String(env?.BILLING_DEFER_PHONES || "").replace(/^﻿/, "").trim();
   let list = [];
   if (raw) {
     try { const parsed = JSON.parse(raw); list = Array.isArray(parsed) ? parsed.map(String) : []; } catch { list = raw.split(/[;,\r\n]+/); }
   }
   return new Set(list.map((value) => String(value).replace(/\D/g, "").slice(-8)).filter((value) => value.length === 8));
+}
+function billingDeferredPhoneKeys(env, day) {
+  if (!(Number(day) < 20)) return new Set();
+  return billingOtherDatePhoneKeys(env);
 }
 // 2026-12-09: cliente que paga "tarde" por costumbre (los 3 meses anteriores PAGADO con fecha de pago el día 22 o después, p. ej. "yo pago los 24"):
 // el recordatorio de inicio de mes le molesta y lo escribe a reclamar. Se detecta en la propia planilla (columnas "Fecha Pago <mes>"), sin listas.
