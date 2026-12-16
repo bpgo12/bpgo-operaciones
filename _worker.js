@@ -1004,12 +1004,14 @@ async function buildBotContext(env, phone, fallbackName) {
   // formatos distintos hacían que el filtro por fecha nunca funcionara como texto. Se filtra acá
   // en JS con fechas reales en vez de confiar en la comparación de strings en SQL.
   const historyRows = await env.DB.prepare(`SELECT direction, message_type, message_text, created_at
-    FROM whatsapp_inbox_messages WHERE phone = ? ORDER BY created_at DESC LIMIT 20`).bind(phone).all();
-  let history = (historyRows.results || []).reverse();
+    FROM whatsapp_inbox_messages WHERE phone = ? ORDER BY created_at DESC LIMIT 60`).bind(phone).all();
+  // Caso real (2026-12-16): con solo los últimos 16 mensajes el modelo no veía lo que la clienta había contado el día anterior (luces, reinicio,
+  // dispositivos, desde cuándo) y se lo volvió a preguntar. Ve toda la conversación en curso (sin silencios de más de 24 h), hasta 30 mensajes.
+  let history = currentConversationRows(historyRows.results || []).reverse();
   if (reactivatedAt && Number.isFinite(reactivatedAt)) {
     history = history.filter((row) => Date.parse(row.created_at) >= reactivatedAt);
   }
-  history = history.slice(-16);
+  history = history.slice(-30);
   const customer = await findCustomerForWhatsApp(env, phone, fallbackName);
   const faq = await getBotFaqText(env);
   await ensureWhatsAppAutomationTable(env);
@@ -2173,6 +2175,7 @@ El link de pago, los datos de transferencia, el saldo cuando lo preguntan, el no
 - Antes de asumir que palabras como "señal", "mala señal", "sin señal" o "intermitente" se refieren al servicio BPGO, identifica el contexto. Si el cliente habla de su trabajo, faena, minera, campamento, oficina, cobertura móvil o del lugar donde está temporalmente, NO inicies diagnóstico del router ni lo trates como una falla BPGO salvo que diga explícitamente que es el internet BPGO. Frases como "a la tarde cancelo, está mala la señal donde trabajo" significan que pagará más tarde porque en su trabajo tiene mala conectividad; responde brevemente confirmando que puede hacerlo más tarde y NO hagas preguntas técnicas.
 - Si el cliente reporta una falla técnica y NO pidió una visita ni un descuento todavía, haz diagnóstico progresivo y pregunta UNA sola cosa por respuesta, sin repetir lo ya contestado: primero luz del router, luego reinicio por 2 minutos, después si afecta a todos los dispositivos y finalmente desde cuándo comenzó. Para lentitud, comienza preguntando si ocurre en todos los equipos o solo en uno. Indaga a fondo: NO uses "visit_request" mientras falte reinicio del router, estado de las luces o desde cuándo ocurre; que afecte a todos los dispositivos NO basta por sí solo.
 - Solo después de haber cubierto esos puntos y que el problema siga, o si el cliente pide explícitamente una visita/técnico, usa "visit_request" con un resumen COMPLETO en "reason": todo lo que el cliente contó (luz, reinicio y resultado, dispositivos, desde cuándo, y cualquier otro detalle) para que el técnico llegue sabiendo qué pasa. El sistema se encarga de pedir dirección, horario en casa y nombre del titular; no los preguntes tú.
+- Antes de preguntar cualquier dato del diagnóstico (luces, reinicio, dispositivos, desde cuándo, WiFi o cable), busca la respuesta en TODO el historial, incluido lo que contó el día anterior o un agente: lo ya contestado NO se pregunta de nuevo, ni siquiera con otras palabras. Si el cliente dijo "hace una semana", "en todos", "normales" o "ya reinicié varias veces", eso es la respuesta. Si el cliente reclama que repites preguntas ("ya se lo dije", "te lo dije varias veces"), pide perdón en pocas palabras y avanza: con luces, reinicio, dispositivos y desde cuándo ya cubiertos y el problema sigue, usa "visit_request" con el resumen completo, sin más preguntas.
 - Una solicitud de instalación o de coordinar una fecha NO es una falla: no hagas preguntas del router.
 
 **WiFi y router de la casa del cliente (no es una falla del servicio)**
@@ -3423,11 +3426,11 @@ function mentionsTechnicalIssueOrVisit(text) {
 // Diagnóstico mínimo antes de registrar una visita técnica por falla. Cada tema cuenta como cubierto si el bot
 // ya lo preguntó o el cliente ya lo mencionó. Si el cliente pide explícitamente visita/técnico, no se interpone.
 const DIAGNOSTIC_STEPS = {
-  devices: { ask: "¿El problema ocurre en todos los dispositivos o solo en uno? 🤔", asked: /dispositivos|equipos/, said: /todos (los )?(dispositivos|equipos)|en todos|solo en (uno|el|mi)/ },
-  cable: { ask: "¿Y conectado por cable al computador también va lento, o solo por WiFi?", asked: /por cable|cable de red|wifi|wi-fi/, said: /por cable|solo (por )?wifi|wi-?fi/ },
-  lights: { ask: "¿Qué luces ves encendidas en el router? ¿Alguna está en rojo o apagada? 💡", asked: /luz|luces|\bled\b/, said: /luz|luces|\bled\b|rojo|roja|titila|parpadea/ },
-  restart: { ask: "Prueba desenchufar el router de la corriente por 2 minutos y vuelve a conectarlo. Cuéntame si mejora 🙏", asked: /reinici|desenchuf|2 minutos/, said: /reinici|desenchuf|apagu|reseteo|resete/ },
-  since: { ask: "¿Desde cuándo notas el problema?", asked: /desde cu[aá]ndo|hace cu[aá]nto/, said: /desde (ayer|hoy|hace|el|la|anoche|la semana)|hace (un|una|\d+|unos|dos|tres)/ },
+  devices: { ask: "¿El problema ocurre en todos los dispositivos o solo en uno? 🤔", asked: /dispositivos|equipos/, said: /(en |a |de )?todos (los )?(dispositivos|equipos)|\b(en|a|de) todos\b|todos los (aparatos|celulares)|hasta en la (tele|television)|solo en (uno|el|mi)/ },
+  cable: { ask: "¿Y conectado por cable al computador también va lento, o solo por WiFi?", asked: /por cable|cable de red|wifi|wi-fi/, said: /por cable|solo (por )?wifi|wi-?fi|cuando se usa wifi/ },
+  lights: { ask: "¿Qué luces ves encendidas en el router? ¿Alguna está en rojo o apagada? 💡", asked: /luz|luces|\bled\b/, said: /luz|luces|\bled\b|rojo|roja|titila|parpadea|normales|verdes?/ },
+  restart: { ask: "Prueba desenchufar el router de la corriente por 2 minutos y vuelve a conectarlo. Cuéntame si mejora 🙏", asked: /reinici|desenchuf|2 minutos/, said: /reinici|desenchuf|apagu|reseteo|resete|recete/ },
+  since: { ask: "¿Desde cuándo notas el problema?", asked: /desde cu[aá]ndo|hace cu[aá]nto/, said: /desde (ayer|hoy|hace|el|la|anoche|la semana)|hace (un|una|\d+|unos|dos|tres)|(una|dos|tres|\d+) (semanas?|dias?|meses)/ },
 };
 
 // Datos que el técnico necesita además del diagnóstico (2026-10-10, pedido de Carlos): dónde es y cuándo hay alguien en casa.
@@ -3438,6 +3441,22 @@ const INCIDENT_EXTRA_STEPS = {
 
 const FAULT_WORDS_RE = /lent[oa]|\btv\b|\btele\b|television|canales|no se ve|sin internet|sin servicio|sin conexion|no tengo internet|no hay internet|no funciona|falla|se cae|se corta|intermitente|no carga|no navega|sin senal|cortad[oa]|cable/;
 
+// Conversación en curso: de los mensajes más nuevos hacia atrás, hasta un silencio de más de `maxGapHours` (también entre el último mensaje y ahora).
+// Recibe las filas de más nuevo a más antiguo (con created_at) y las devuelve en ese mismo orden.
+function currentConversationRows(rowsNewestFirst, maxGapHours = 24, now = Date.now()) {
+  const kept = [];
+  let previous = now;
+  for (const row of rowsNewestFirst) {
+    const time = Date.parse(row.created_at);
+    if (Number.isFinite(time)) {
+      if (previous - time > maxGapHours * 3600000) break;
+      previous = Math.min(previous, time);
+    }
+    kept.push(row);
+  }
+  return kept;
+}
+
 async function pendingDiagnosticQuestion(env, phone, customerText, knownAddress) {
   const normalizedNow = cyberNormalize(customerText);
   const explicitVisit = /\b(visita|tecnico|que vengan|agendar|agenden|agendemos|mandar a alguien|venir)\b/.test(normalizedNow);
@@ -3445,11 +3464,14 @@ async function pendingDiagnosticQuestion(env, phone, customerText, knownAddress)
   // 2026-10-08: "programemos para mañana o el sábado la instalación de la fibra" recibió "¿qué luces ves?").
   if (/\b(instal\w*|program\w*|coordin\w*|fecha|horario|manana|sabado|domingo|lunes|martes|miercoles|jueves|viernes|despues de las?)\b/.test(normalizedNow)) return null;
   await ensureWhatsAppInboxTable(env);
+  // Caso real (2026-12-16): una clienta con una falla de varios días ya había contado luces, reinicio, "en todos los dispositivos" y "hace una semana"
+  // el día anterior; como solo se miraban las últimas 6 horas, el bot volvió a hacerle las mismas preguntas y ella reclamó. La memoria es la
+  // conversación en curso completa (hacia atrás hasta un silencio de más de 24 h), no una ventana fija de horas.
   const rows = await env.DB.prepare(
-    `SELECT direction, message_text FROM whatsapp_inbox_messages WHERE phone = ? AND created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-6 hours')
-     AND COALESCE(message_text, '') != '' ORDER BY created_at DESC LIMIT 20`
+    `SELECT direction, message_text, created_at FROM whatsapp_inbox_messages WHERE phone = ? AND created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days')
+     AND COALESCE(message_text, '') != '' ORDER BY created_at DESC LIMIT 80`
   ).bind(phone).all();
-  const history = rows.results || [];
+  const history = currentConversationRows(rows.results || []);
   const outbound = history.filter((row) => row.direction === "outbound").map((row) => cyberNormalize(row.message_text)).join(" | ");
   const inbound = history.filter((row) => row.direction !== "outbound").map((row) => cyberNormalize(row.message_text)).concat(normalizedNow).join(" | ");
   // Solo se indaga cuando el cliente de verdad reportó una falla (o pidió un técnico); cualquier otro tema pasa tal cual.
@@ -3472,14 +3494,50 @@ async function pendingDiagnosticQuestion(env, phone, customerText, knownAddress)
   return null;
 }
 
+// Red de seguridad (2026-12-16): si el modelo vuelve a hacer una pregunta de diagnóstico que el cliente YA contestó en esta conversación
+// ("¿desde cuándo?", "¿en todos los dispositivos?", "¿qué luces ves?"), esa pregunta no se envía: se sigue con lo que falta o se registra la visita.
+const ANSWERED_DIAGNOSTIC_CHECKS = [
+  { step: "since", question: /desde cuando|hace cuanto|cuando (comenzo|empezo|partio)/, answered: /desde (ayer|hoy|hace|el|la|anoche|la semana)|hace (un|una|\d+|unos|unas|dos|tres|varios|varias|mas)|(una|dos|tres|\d+) (semanas?|dias?|meses)/ },
+  { step: "devices", question: /(todos|solo|un solo|uno solo)\b.{0,50}(dispositivos|equipos|aparatos)|(dispositivos|equipos|aparatos).{0,50}\b(todos|solo|uno)\b/, answered: /\b(en|a|de) todos\b|todos (los )?(dispositivos|equipos|aparatos|celulares)|hasta en la (tele|television)|solo (en )?(uno|el|mi|un)\b/ },
+  { step: "lights", question: /estado de las luces|\bluces\b.{0,30}\b(normales|roj[ao]s?|apagad[ao]s?|encendidas)|alguna (luz|esta).{0,20}\broj[ao]|que luces/, answered: /\bnormales\b|\bverdes?\b|\broj[ao]s?\b|\bapagad[ao]s?\b|titila|parpadea/ },
+];
+// Solo cuentan las frases que son pregunta ("...?"): una frase afirmativa que menciona las luces o los dispositivos no es la pregunta.
+function repeatedDiagnosticQuestion(replyText, customerMessages) {
+  const reply = cyberNormalize(replyText);
+  const questions = reply.split("?").slice(0, -1).map((part) => part.split(/[.!¡\n]/).pop());
+  if (!questions.length) return null;
+  // Preguntas de otro flujo (días sin servicio para un descuento) no son diagnóstico.
+  if (/descuento|monto|ajuste|dias sin servicio|cuantos dias/.test(reply)) return null;
+  const said = cyberNormalize(customerMessages);
+  for (const question of questions) {
+    // "¿Desde cuándo está así en todos los dispositivos?" pregunta desde cuándo, no por los dispositivos.
+    const asksSince = ANSWERED_DIAGNOSTIC_CHECKS[0].question.test(question);
+    for (const check of ANSWERED_DIAGNOSTIC_CHECKS) {
+      if (asksSince && check.step !== "since") continue;
+      // "¿Cuál es el estado de las luces ahora / después del reinicio?" es una pregunta nueva, no la repetición de la primera.
+      if (check.step === "lights" && /\b(ahora|despues|sigue|siguen|cambio|aun|todavia|reinicio)\b/.test(question)) continue;
+      if (check.question.test(question) && check.answered.test(said)) return check.step;
+    }
+  }
+  return null;
+}
+async function customerConversationText(env, phone) {
+  await ensureWhatsAppInboxTable(env);
+  const rows = (await env.DB.prepare(
+    `SELECT direction, message_text, created_at FROM whatsapp_inbox_messages WHERE phone = ? AND created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days')
+     AND COALESCE(message_text, '') != '' ORDER BY created_at DESC LIMIT 80`
+  ).bind(phone).all()).results || [];
+  return currentConversationRows(rows).filter((row) => row.direction !== "outbound").map((row) => row.message_text).join(" | ");
+}
+
 // Resumen para quien atiende la incidencia: empareja cada pregunta de diagnóstico del bot con la respuesta del cliente
 // (luces, reinicio, dispositivos, desde cuándo, dirección, horario) en vez de depender de una frase corta del modelo.
 async function buildIncidentSummary(env, phone, aiReason, address) {
   await ensureWhatsAppInboxTable(env);
-  const rows = (await env.DB.prepare(
-    `SELECT direction, message_text FROM whatsapp_inbox_messages WHERE phone = ? AND created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-12 hours')
-     AND COALESCE(message_text, '') != '' ORDER BY created_at ASC LIMIT 40`
-  ).bind(phone).all()).results || [];
+  const rows = currentConversationRows((await env.DB.prepare(
+    `SELECT direction, message_text, created_at FROM whatsapp_inbox_messages WHERE phone = ? AND created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-7 days')
+     AND COALESCE(message_text, '') != '' ORDER BY created_at DESC LIMIT 80`
+  ).bind(phone).all()).results || []).slice(0, 60).reverse();
   const questions = {
     lights: DIAGNOSTIC_STEPS.lights.asked, restart: DIAGNOSTIC_STEPS.restart.asked, devices: DIAGNOSTIC_STEPS.devices.asked,
     cable: DIAGNOSTIC_STEPS.cable.asked, since: DIAGNOSTIC_STEPS.since.asked,
@@ -3530,6 +3588,14 @@ async function executeBotAction(env, credentials, phone, action, message) {
   if (textProblem) {
     console.error("bot_text_blocked", textProblem);
     action = action.action === "reply" ? { action: "escalate", reason: `bot_text_blocked_${textProblem}` } : { ...action, text: undefined };
+  }
+  // Pregunta de diagnóstico que el cliente ya contestó: no se repite. Si el cliente a su vez pregunta algo ("?"), se deja la respuesta del modelo.
+  if (action.action === "reply" && action.text && !attachmentOnly && !String(message.customerText || "").includes("?")) {
+    const alreadySaid = await customerConversationText(env, phone).catch(() => "");
+    if (repeatedDiagnosticQuestion(action.text, `${alreadySaid} | ${message.customerText || ""}`)) {
+      // La rama de visita ya pregunta lo que falte (otro punto del diagnóstico, dirección, horario) o registra la visita si todo está cubierto.
+      return executeBotAction(env, credentials, phone, { action: "visit_request", reason: await buildIncidentSummary(env, phone, null, null) }, message);
+    }
   }
   if (action.action === "reply" && action.text && claimsRequestRegistered(action.text) && isInstallationInquiry(message.customerText)) {
     return executeBotAction(env, credentials, phone, { action: "new_customer_request" }, message);

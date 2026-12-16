@@ -1172,7 +1172,8 @@ assert.match(worker, /action = \{ \.\.\.action, text: sanitizeBotDisclosure\(act
 }
 assert.match(worker, /\.bind\(phone, "%datos para realizar la instalaci%"\)\.first\(\);/);
 assert.match(worker, /dataPackage\.rut && \(dataPackage\.email \|\| dataPackage\.phone\) && dataPackage\.name && dataPackage\.address/);
-assert.match(worker, /history = history\.slice\(-16\);/);
+// 2026-12-16: el modelo ve la conversación en curso completa (sin silencios de más de 24 h), hasta 30 mensajes (antes 16 fijos).
+assert.match(worker, /history = history\.slice\(-30\);/);
 assert.match(worker, /LEE TODO el historial antes de responder/);
 
 // 2026-10-22: una corrida con todos los envíos fallidos no cierra la cobranza del día; el respaldo sigue reintentando.
