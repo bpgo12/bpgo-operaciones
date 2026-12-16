@@ -444,6 +444,19 @@ function normalizeComparablePhone(value) {
   return phone.length >= 8 ? phone.slice(-8) : phone;
 }
 
+// Plan contratado del cliente (planilla de cobranza / ficha), p. ej. "BASICO 30MB". Sirve para contestar "¿cuántos megas tengo?".
+function contractedPlanForPhone(state, wanted) {
+  if (!wanted) return null;
+  for (const collection of [state?.billingCustomers, state?.customers]) {
+    for (const customer of Array.isArray(collection) ? collection : []) {
+      const candidate = normalizeComparablePhone(customer.phone || customer.whatsapp || customer.telefono || "");
+      const plan = String(customer.plan || "").trim();
+      if (candidate && candidate === wanted && plan) return plan;
+    }
+  }
+  return null;
+}
+
 async function findCustomerForWhatsApp(env, phone, fallbackName) {
   const row = await env.DB.prepare("SELECT data FROM app_state WHERE id = 'main'").first().catch(() => null);
   const state = row?.data ? JSON.parse(row.data) : null;
@@ -468,6 +481,7 @@ async function findCustomerForWhatsApp(env, phone, fallbackName) {
       id: String(customer.id || customer.rut || customer.customerName || ""),
       name: customer.customerName || customer.name || fallbackName || null,
       address: customer.address || customer.direccion || null,
+      plan: contractedPlanForPhone(state, wanted),
       balance: hasExplicitBalance ? Number(rawBalance) : null,
       dueDate: customer.dueDate || customer.vencimiento || null,
       paymentStatus: status || null,
@@ -490,6 +504,7 @@ async function findCustomerForWhatsApp(env, phone, fallbackName) {
         id: String(customer.id || customer.rut || customer.name || ""),
         name: customer.name || customer.client || fallbackName || null,
         address: customer.address || customer.direccion || null,
+        plan: contractedPlanForPhone(state, wanted),
         balance: hasExplicitBalance ? Number(rawBalance) : null,
         dueDate: customer.dueDate || customer.vencimiento || null,
         paymentStatus: status || null,
@@ -1834,9 +1849,25 @@ function matchChosenPlan(groupKey, text) {
 // igual? Me puedes dar más información" recibió "Anotado ✅ Todavía me falta..." y quedó guardado como nombre del titular.
 // Las dudas comunes sobre qué incluyen los planes se responden con texto fijo (según las FAQ: BPGO provee solo internet).
 const SALES_PLAN_INFO_REPLY = "Todos nuestros planes son de internet por fibra óptica, sin límite de datos. No incluyen TV: para ver contenido puedes usar las plataformas de streaming que prefieras (Netflix, Disney+, etc.). La instalación tiene un costo único de $" + INSTALLATION_COST.toLocaleString("es-CL") + ".";
+// Caso real (2026-12-16): con los planes ya ofrecidos, el cliente preguntó "¿Ésos planes son de internet hogar?" y el bot lo mandó a un agente
+// ("Voy a dejar esta consulta..."). Qué tipo de servicio son los planes (hogar, fibra, WiFi, límite de datos) se contesta con texto fijo.
 function isSalesPlanInfoQuestion(text) {
   const normalized = cyberNormalize(text);
-  return /\b(incluye|incluyen|trae|traen|viene|vienen|ofrece|ofrecen|informacion|detalle|detalles|tv|tele|television|canales|ilimitad[oa]s?|que (es|son) lo|en que consiste)\b/.test(normalized);
+  return /\b(incluye|incluyen|trae|traen|viene|vienen|ofrece|ofrecen|informacion|detalle|detalles|tv|tele|television|canales|ilimitad[oa]s?|que (es|son) lo|en que consiste)\b/.test(normalized)
+    || isSalesPlanKindQuestion(text);
+}
+function isSalesPlanKindQuestion(text) {
+  // Solo si es una pregunta (con "?") y corta: "casa", "wifi" o "antena" aparecen todo el rato en direcciones y relatos ("es una casa azul").
+  if (!/\?/.test(String(text || "")) || String(text || "").length > 120) return false;
+  const normalized = cyberNormalize(text);
+  if (/\b(empresa|empresas|negocio|comercial|pyme)\b/.test(normalized)) return false;
+  return /\b(hogar|hogares|residenciales?|domiciliari[oa]|fibra|fibra optica|wifi|inalambric[oa]|antena|sin limite|limite de datos|limite|gigas)\b/.test(normalized)
+    || /\b(para|de) (la |mi )?casa\b/.test(normalized);
+}
+function salesPlanInfoReply(text) {
+  const normalized = cyberNormalize(text);
+  const lead = /\b(hogar|hogares|casa|residenciales?|domiciliari[oa]|particular)\b/.test(normalized) ? "Sí, son planes de internet para el hogar. " : "";
+  return `${lead}${SALES_PLAN_INFO_REPLY}`;
 }
 
 function planConfirmationMessage(plan) {
@@ -2141,6 +2172,8 @@ const BOT_SYSTEM_PROMPT = `Eres el asistente de WhatsApp de BPGO (Consultora y S
 - BPGO provee ÚNICAMENTE internet por fibra óptica; NO vende TV. Si preguntan si los planes incluyen TV, dilo claro y amable: son solo de internet y para ver contenido pueden usar plataformas de streaming legales. Si un cliente ya instalado dice que su TV o aplicación no funciona, primero revisa si hay problema de internet (luces del router, reinicio); si el internet funciona, explica que el contenido de TV por aplicaciones es externo a BPGO. Nunca recomiendes ni des soporte a servicios IPTV no regularizados.
 - Sectores con cobertura: Cayucupil, Peleco, Lanalhue, Trangilboro, Llenquehue, Tres Sauces, Los Aromos, La Curva, Fundo Anique, Rucañire, Huechicura y cercanos. Hay dos tarifarios según el sector: NUNCA cotices un plan, velocidad o precio de memoria.
 - Política de pago de la INSTALACIÓN (única versión válida, nunca la contradigas ni la inventes distinta): el costo de instalación ($25.000) más el mes de servicio por adelantado, calculado proporcional a los días que resten del mes, se pagan AL MOMENTO DE LA INSTALACIÓN. NUNCA se cobran en la boleta ni se difieren al primer mes de servicio. Si dudas de cualquier otro detalle de cómo se cobra una instalación, usa "escalate" en vez de inventar.
+- PLAN CONTRATADO: si en "Cliente identificado" figura "plan contratado", puedes decírselo (es dato verificado). Nunca inventes la velocidad de subida/carga: si la pregunta, di el plan contratado y que un agente confirma el dato exacto. Si el cliente hace una pregunta que no es del diagnóstico (megas, plan, pagos), respóndela SOLA: no le agregues en el mismo mensaje una pregunta de diagnóstico.
+- Prospecto que ya recibió los planes y pregunta qué son ("¿son de internet hogar?", "¿es fibra?", "¿tienen límite de datos?"): los planes son de internet por fibra óptica para el hogar, sin límite de datos y sin TV; respóndelo tú, no lo mandes a un agente.
 - FECHA DE PAGO: el servicio se paga por adelantado y la fecha de pago es SIEMPRE entre el 1 y el 10 de cada mes. Es la única fecha que puedes decir. Excepción: si en "Cliente identificado" figura "fecha de pago acordada aparte", a ese cliente NO le digas del 1 al 10 ni le confirmes ninguna fecha: usa "escalate". Si un cliente que ya pagó este mes pregunta cuándo corresponde el otro pago, es el del mes siguiente (también del 1 al 10); nunca le preguntes "¿a qué otro pago te refieres?".
 - El medio de pago PREFERIDO es el portal con tarjeta de débito o crédito (https://bpgo.cl/pagar), el único link oficial. Cuando el cliente diga que va a pagar por transferencia o depósito, o pregunte cómo pagar, ofrécele primero el portal; los datos bancarios los entrega el sistema solo si insiste o no puede usar tarjeta (nunca los inventes). Al recordar o confirmar un pago pendiente, menciona el portal.
 - BPGO SÍ recibe pagos por transferencia bancaria y CajaVecina además del portal. NUNCA digas que "no se puede realizar transferencia" ni que el único medio es el portal. Si el cliente no puede pagar por el portal porque no tiene banca en línea ni tarjeta, el sistema le entrega por código la opción de efectivo en CajaVecina con los datos de la cuenta: no lo escales ni le repitas el link. Si tiene otra dificultad para pagar (no entiende el portal, es adulto mayor), no insistas con el mismo link: usa "escalate" para que una persona lo guíe.
@@ -2326,6 +2359,27 @@ function customerStatesPaymentPending(value) {
 // una clienta con el mes pagado preguntó "cuándo me corresponde el otro pago" y el bot contestó "¿a qué otro pago te refieres?". La única excepción
 // son los clientes marcados de color en la planilla (secreto BILLING_DEFER_PHONES, con otra fecha de pago): a ellos el bot nunca les dice "del 1 al 10"
 // ni inventa otra fecha, los atiende una persona. Solo preguntas ("cuándo toca pagar", "cuál es la fecha de pago"), no afirmaciones ("yo pago los 24").
+// Caso real (2026-12-16): una clienta con falla preguntó "¿cuántos megas de carga son?" y el bot lo mezcló con el diagnóstico, sin decirle su plan.
+// Si el cliente está identificado y su plan figura en la planilla, se le dice el plan y la velocidad contratada.
+function planSpeedQuestion(value) {
+  const t = cyberNormalize(value);
+  if (!t || t.length > 140) return false;
+  if (/\d+\s*(mb|megas?)\b.*\b(marca|mide|medi|sale|llega|da)\b|\b(marca|mide|medi|sale|llega)\b/.test(t)) return false;
+  return /\bcuant[oa]s? (megas?|mb|mbps|velocidad)\b/.test(t)
+    || /\b(velocidad|megas?|mb|mbps) (de |del )?(carga|subida|bajada|descarga)\b/.test(t)
+    || /\bque (velocidad|plan|megas?) (tengo|es el mio|contrate|tiene mi)\b/.test(t)
+    || /\bcual es (mi|el) (plan|velocidad)\b/.test(t)
+    || /\b(de )?cuanto es mi (plan|velocidad)\b/.test(t)
+    || /\bcuantos (megas|mb) (tengo|son|trae|tiene|es)\b/.test(t);
+}
+function planSpeedReply(plan, value) {
+  const label = String(plan || "").replace(/\s*\+\s*TV.*$/i, "").trim();
+  const speed = (label.match(/(\d{2,3})\s*MB/i) || [])[1];
+  const base = speed ? `Tu plan es el ${label}: ${speed} Mb/s de velocidad contratada. 🙌` : `Tu plan es el ${label}. 🙌`;
+  const upload = /\b(carga|subida|subir|sube)\b/.test(cyberNormalize(value));
+  return upload ? `${base} Para el dato exacto de subida te lo confirma un agente si lo necesitas.` : base;
+}
+
 const PAYMENT_DATE_REPLY = "El servicio se paga por adelantado: la fecha de pago es siempre entre el 1 y el 10 de cada mes 🙌 Si este mes ya figura pagado, el próximo pago corresponde al mes siguiente, también entre el 1 y el 10.";
 function paymentDateQuestion(value) {
   const text = String(value || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/\s+/g, " ").trim();
@@ -2606,6 +2660,10 @@ async function callBotResponder(env, context, inboundMessage, media) {
   if (inboundMessage?.type !== "image" && inboundMessage?.type !== "document" && !alreadyPaidClaim && customerStatesPaymentPending(inboundBurstText(context.history, inboundMessage?.text))) {
     return { action: "escalate", text: "Ya te comunico con un agente de BPGO, en breve te responde por acá. 🙌", reason: "El cliente indica que tiene el pago pendiente (posible aviso de plazo o fecha de pago): lo resuelve una persona." };
   }
+  // "¿Cuántos megas tengo?": se contesta con el plan de la planilla, sin mezclarlo con el diagnóstico.
+  if (!media && inboundMessage?.type !== "image" && inboundMessage?.type !== "document" && context.customer?.plan && planSpeedQuestion(inboundMessage?.text)) {
+    return { action: "reply", text: planSpeedReply(context.customer.plan, inboundMessage?.text) };
+  }
   // "¿Cuándo me corresponde pagar?": del 1 al 10 para todos, salvo los clientes con otra fecha acordada (esos los ve una persona).
   if (!media && inboundMessage?.type !== "image" && inboundMessage?.type !== "document" && !alreadyPaidClaim && paymentDateQuestion(inboundMessage?.text)) {
     if (context.otherPaymentDate) return { action: "escalate", text: "Ya te comunico con un agente de BPGO, en breve te responde por acá. 🙌", reason: "El cliente tiene otra fecha de pago (marcado en la planilla) y pregunta por ella: la confirma una persona." };
@@ -2649,6 +2707,7 @@ async function callBotResponder(env, context, inboundMessage, media) {
     const billingTopic = mentionsBillingTopic(inboundMessage?.text);
     const details = [
       context.customer.address ? `dirección ${context.customer.address}` : null,
+      context.customer.plan ? `plan contratado ${context.customer.plan}` : null,
       context.otherPaymentDate ? "fecha de pago acordada aparte: NO le digas que paga del 1 al 10 ni le confirmes otra fecha, usa escalate si pregunta por ella" : null,
       !billingTopic ? "datos de cobranza omitidos: el cliente no consultó por pagos, NO menciones saldo, deuda ni estado de pago"
         : context.customer.billingAuthoritative && balanceText ? `saldo registrado ${balanceText}` : "saldo no disponible para confirmación automática",
@@ -4625,7 +4684,7 @@ async function runBotForInboundMessages(env, changes) {
           if (salesLead.status === "awaiting_plan" && String(text || "").trim()) {
             if (isSalesPlanInfoQuestion(text)) {
               const planLines = (PLAN_GROUPS[salesLead.plan_group]?.plans || []).map((p) => `• ${p.speed} — $${p.price.toLocaleString("es-CL")}/mes`).join("\n");
-              await sendBotReply(env, credentials, phone, `${SALES_PLAN_INFO_REPLY}\n\nPlanes disponibles en tu sector:\n${planLines}\n\n¿Cuál te gustaría contratar?`, preferAudio);
+              await sendBotReply(env, credentials, phone, `${salesPlanInfoReply(text)}\n\nPlanes disponibles en tu sector:\n${planLines}\n\n¿Cuál te gustaría contratar?`, preferAudio);
               continue;
             }
             const plan = matchChosenPlan(salesLead.plan_group, text);
@@ -4667,7 +4726,7 @@ async function runBotForInboundMessages(env, changes) {
             // antes (para no mandarle un caso a medio llenar).
             if (isSalesPlanInfoQuestion(text) && !/\d{7,}|@/.test(text)) {
               const stillMissing = missingInstallationFields(salesLead);
-              await sendBotReply(env, credentials, phone, `${SALES_PLAN_INFO_REPLY}${stillMissing.length ? `\n\nPara avanzar con tu instalación todavía necesito: ${stillMissing.join(", ")}.` : ""}`, preferAudio);
+              await sendBotReply(env, credentials, phone, `${salesPlanInfoReply(text)}${stillMissing.length ? `\n\nPara avanzar con tu instalación todavía necesito: ${stillMissing.join(", ")}.` : ""}`, preferAudio);
               continue;
             }
             const fragment = classifyInstallationFragment(text, {
