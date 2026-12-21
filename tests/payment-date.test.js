@@ -16,7 +16,7 @@ vm.runInContext([
   grab(/const PAYMENT_DATE_REPLY = .*\n/, "PAYMENT_DATE_REPLY"),
   grab(/function paymentDateQuestion\(value\) \{[\s\S]*?\n\}\n/, "paymentDateQuestion"),
   grab(/function billingOtherDatePhoneKeys\(env\) \{[\s\S]*?\n\}\n/, "billingOtherDatePhoneKeys"),
-  grab(/function billingDeferredPhoneKeys\(env, day\) \{[\s\S]*?\n\}\n/, "billingDeferredPhoneKeys"),
+  grab(/function billingDeferredPhoneKeys\(env, day, extraKeys\) \{[\s\S]*?\n\}\n/, "billingDeferredPhoneKeys"),
 ].join("\n") + "\nthis.PAYMENT_DATE_REPLY = PAYMENT_DATE_REPLY;", context);
 const { paymentDateQuestion, billingOtherDatePhoneKeys, billingDeferredPhoneKeys, PAYMENT_DATE_REPLY } = context;
 
@@ -59,9 +59,12 @@ assert.equal(keys.has("12000003"), false);
 assert.equal(billingOtherDatePhoneKeys({}).size, 0);
 assert.equal(billingDeferredPhoneKeys(env, 25).size, 0, "desde el día 20 la cobranza automática los incluye");
 assert.equal(billingDeferredPhoneKeys(env, 10).size, 2);
+assert.equal(billingDeferredPhoneKeys(env, 10, new Set(["12000009"])).size, 3, "suma los de la tabla billing_other_date_phones");
+assert.equal(billingDeferredPhoneKeys(env, 25, new Set(["12000009"])).size, 0);
+assert.match(source, /CREATE TABLE IF NOT EXISTS billing_other_date_phones/);
 
 // --- Cableado: el contexto marca al cliente; la respuesta va antes del link de pago; excepción escala; prompt con la regla
-assert.match(source, /otherPaymentDate = billingOtherDatePhoneKeys\(env\)\.has\(/);
+assert.match(source, /otherPaymentDate = billingOtherDatePhoneKeys\(env\)\.has\(phoneKey\) \|\| \(await billingExtraOtherDatePhoneKeys\(env\)\)\.has\(phoneKey\)/);
 assert.match(source, /return \{ history, customer, faq, hasPendingReceipt: Boolean\(pendingReceipt\), otherPaymentDate \}/);
 const hook = source.indexOf("paymentDateQuestion(inboundMessage?.text)");
 const linkRule = source.indexOf("if (isPaymentLinkRequest(inboundMessage?.text))");
@@ -73,5 +76,9 @@ const prompt = source.slice(source.indexOf("const BOT_SYSTEM_PROMPT"), source.in
 assert.match(prompt, /FECHA DE PAGO: el servicio se paga por adelantado y la fecha de pago es SIEMPRE entre el 1 y el 10/);
 assert.match(prompt, /fecha de pago acordada aparte/);
 assert.match(source, /context\.otherPaymentDate \? "fecha de pago acordada aparte/);
+
+// Corte masivo: quien tiene fecha acordada del 23 en adelante no se corta el día 23
+assert.match(source, /FROM billing_other_date_phones WHERE pay_day >= 23/);
+assert.match(source, /lateDatePhones\.has\(phone\)\) \{ skip\(entry\.name, "su fecha de pago acordada es el 23 o después"/);
 
 console.log("payment-date tests passed");

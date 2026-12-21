@@ -86,7 +86,7 @@ const manual = api.billingEligibilityFromRows(suspRows, new Date("2026-09-23T16:
 assert.deepEqual(Array.from(manual.eligible, (item) => item.customerName), ["Suspendido mes", "Pendiente normal"]);
 assert.equal(manual.excluded.find((item) => item.customerName === "Retirado mes").reason, "inactive_or_suspended");
 assert.equal(manual.excluded.find((item) => item.customerName === "Cortado estado").reason, "inactive_or_suspended");
-assert.match(worker, /billingEligibilityFromRows\(source\.rows, new Date\(\), await pendingPaymentReceiptPhones\(env, month\),\s*\{ includeSuspended: true, deferredPhones: billingDeferredPhoneKeys\(env, chileDateParts\(\)\.day\), deferLatePayers: chileDateParts\(\)\.day < 20 \}\)/);
+assert.match(worker, /billingEligibilityFromRows\(source\.rows, new Date\(\), await pendingPaymentReceiptPhones\(env, month\),\s*\{ includeSuspended: true, deferredPhones: billingDeferredPhoneKeys\(env, chileDateParts\(\)\.day, await billingExtraOtherDatePhoneKeys\(env\)\), deferLatePayers: chileDateParts\(\)\.day < 20 \}\)/);
 
 // 2026-12-09: clientes con otra fecha de pago (amarillos en la planilla) no entran al envío manual antes del día 20; los CORTADO siguen
 // excluidos por su propio motivo y los demás clientes no cambian.

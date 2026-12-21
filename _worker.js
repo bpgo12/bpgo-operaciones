@@ -1034,7 +1034,8 @@ async function buildBotContext(env, phone, fallbackName) {
     WHERE phone=? AND case_type='payment' AND status IN ('suggested','reviewing')
     AND created_at >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-3 days') LIMIT 1`).bind(phone).first();
   // Cliente con otra fecha de pago (marcado de color en la planilla, lista BILLING_DEFER_PHONES): al resto se le dice "del 1 al 10".
-  const otherPaymentDate = billingOtherDatePhoneKeys(env).has(String(phone || "").replace(/\D/g, "").slice(-8));
+  const phoneKey = String(phone || "").replace(/\D/g, "").slice(-8);
+  const otherPaymentDate = billingOtherDatePhoneKeys(env).has(phoneKey) || (await billingExtraOtherDatePhoneKeys(env)).has(phoneKey);
   return { history, customer, faq, hasPendingReceipt: Boolean(pendingReceipt), otherPaymentDate };
 }
 
@@ -5114,9 +5115,20 @@ function billingOtherDatePhoneKeys(env) {
   }
   return new Set(list.map((value) => String(value).replace(/\D/g, "").slice(-8)).filter((value) => value.length === 8));
 }
-function billingDeferredPhoneKeys(env, day) {
+function billingDeferredPhoneKeys(env, day, extraKeys) {
   if (!(Number(day) < 20)) return new Set();
-  return billingOtherDatePhoneKeys(env);
+  return new Set([...billingOtherDatePhoneKeys(env), ...(extraKeys || [])]);
+}
+// Clientes con otra fecha de pago agregados después de generar el secreto (lista estática de la planilla). Viven en D1: el secreto no se puede
+// leer de vuelta, así que sumar uno ahí obligaba a regenerar toda la lista. 2026-12-21: primer caso, un cliente que paga siempre el 24.
+async function billingExtraOtherDatePhoneKeys(env) {
+  try {
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS billing_other_date_phones (phone TEXT PRIMARY KEY, pay_day INTEGER, note TEXT, created_at TEXT DEFAULT (datetime('now')))").run();
+    const rows = await env.DB.prepare("SELECT phone FROM billing_other_date_phones").all();
+    return new Set((rows.results || []).map((row) => String(row.phone).replace(/\D/g, "").slice(-8)).filter((value) => value.length === 8));
+  } catch {
+    return new Set();
+  }
 }
 // 2026-12-09: cliente que paga "tarde" por costumbre (los 3 meses anteriores PAGADO con fecha de pago el día 22 o después, p. ej. "yo pago los 24"):
 // el recordatorio de inicio de mes le molesta y lo escribe a reclamar. Se detecta en la propia planilla (columnas "Fecha Pago <mes>"), sin listas.
@@ -6006,7 +6018,7 @@ async function sendBillingMessages(request, env) {
     }
     const month = BILLING_MONTHS_ES[chileDateParts().month - 1];
     const eligibility = billingEligibilityFromRows(source.rows, new Date(), await pendingPaymentReceiptPhones(env, month),
-      { includeSuspended: true, deferredPhones: billingDeferredPhoneKeys(env, chileDateParts().day), deferLatePayers: chileDateParts().day < 20 });
+      { includeSuspended: true, deferredPhones: billingDeferredPhoneKeys(env, chileDateParts().day, await billingExtraOtherDatePhoneKeys(env)), deferLatePayers: chileDateParts().day < 20 });
     if (!eligibility.ok) {
       return Response.json({ ok: false, sent: 0, skipped: 0, failed: 0, excluded: 0, error: eligibility.error, results: [] }, { status: 422 });
     }
@@ -6528,6 +6540,9 @@ async function computeServiceCutCandidates(env, now = new Date()) {
   if (!sheet.ok) return { ok: false, error: "La planilla no tiene las columnas esperadas.", cut: [], skipped: [] };
   await applyServiceNameAliases(env, sheet.list).catch(() => []);
   const excluded = serviceCutExcludedKeys(env);
+  // Clientes con fecha de pago acordada posterior al día 23 (tabla billing_other_date_phones): cortarlos el 23 sería cortar a alguien al día con su fecha.
+  const lateDatePhones = new Set(((await env.DB.prepare("SELECT phone, pay_day FROM billing_other_date_phones WHERE pay_day >= 23").all().catch(() => null))?.results || [])
+    .map((row) => normalizeComparablePhone(row.phone)));
   const queue = (await env.DB.prepare(`SELECT q.phone, q.customer_name FROM billing_suspension_queue q
     WHERE q.billing_month = ? AND q.status IN ('pending', 'suspended') AND EXISTS (
       SELECT 1 FROM billing_automation_sends s WHERE s.billing_month = q.billing_month AND s.stage = 'day23' AND s.phone = q.phone AND s.is_test = 0
@@ -6547,6 +6562,7 @@ async function computeServiceCutCandidates(env, now = new Date()) {
     if (entry.monthStatus === "PAGADO") { skip(entry.name, "ya pagó", entry.key); continue; }
     if (entry.monthStatus && !/SUSPEND/.test(entry.monthStatus)) { skip(entry.name, `el mes figura ${entry.monthStatus}`, entry.key); continue; }
     if (excluded.has(entry.key) || excluded.has(entry.deviceKey)) { skip(entry.name, "en la lista de excluidos", entry.key); continue; }
+    if (lateDatePhones.has(phone)) { skip(entry.name, "su fecha de pago acordada es el 23 o después", entry.key); continue; }
     const review = await env.DB.prepare("SELECT 1 AS found FROM receipt_payment_log WHERE phone LIKE ? AND decision = 'review' AND registered = 0 AND created_at > datetime('now', '-3 days') LIMIT 1")
       .bind(`%${entry.phone}`).first().catch(() => null);
     if (review) { skip(entry.name, "tiene un comprobante en revisión", entry.key); continue; }
