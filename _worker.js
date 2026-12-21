@@ -5305,6 +5305,107 @@ async function manualReminderV2Status(env, create = false) {
   return status;
 }
 
+// ===== Avisos por sector (2026-12-21) =====
+// Falla en un nodo (primer caso: Peleco): se avisa por WhatsApp a todos los clientes del sector que no estén cortados. Fuera de las 24 h solo se
+// puede escribir con una plantilla aprobada, así que hay una genérica con el sector como variable. Un aviso es una fila de sector_alert_jobs; la
+// corrida de 10 minutos lo procesa cuando la plantilla está APROBADA y deja una fila por cliente en sector_alert_sends (no repite a nadie).
+const SECTOR_ALERT_TEMPLATE = {
+  name: "aviso_falla_sector_bpgo",
+  language: "es_CL",
+  text: "Hola 👋 Te informamos que estamos presentando una falla en la red del sector {{1}} que puede estar afectando tu servicio de internet. Nuestro equipo ya está trabajando para solucionarla y te avisaremos cuando se normalice. Disculpa las molestias. BP GO",
+  example: "Peleco",
+};
+const SECTOR_ALERT_MAX_PER_RUN = 40;
+
+async function ensureSectorAlertTables(env) {
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS sector_alert_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, sector TEXT NOT NULL, sector_label TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+    sent INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0, excluded INTEGER NOT NULL DEFAULT 0, detail TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')), finished_at TEXT)`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS sector_alert_sends (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, job_id INTEGER NOT NULL, phone TEXT NOT NULL, customer_name TEXT, status TEXT NOT NULL,
+    message_id TEXT, error TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')), UNIQUE(job_id, phone))`).run();
+}
+
+async function sectorAlertTemplateStatus(env, create = false) {
+  const credentials = await getWhatsAppCredentials(env);
+  if (!credentials.accessToken || !credentials.wabaId) return "UNAVAILABLE";
+  const endpoint = `https://graph.facebook.com/v25.0/${encodeURIComponent(credentials.wabaId)}/message_templates`;
+  const headers = { authorization: `Bearer ${credentials.accessToken}`, "content-type": "application/json" };
+  const response = await fetch(`${endpoint}?name=${SECTOR_ALERT_TEMPLATE.name}&fields=name,status,language`, { headers }).catch(() => null);
+  if (!response?.ok) return "UNAVAILABLE";
+  const payload = await response.json().catch(() => ({}));
+  const found = (payload.data || []).find((item) => item.name === SECTOR_ALERT_TEMPLATE.name && item.language === SECTOR_ALERT_TEMPLATE.language);
+  if (found) return found.status || "PENDING";
+  if (!create) return "NOT_FOUND";
+  const created = await fetch(endpoint, { method: "POST", headers, body: JSON.stringify({
+    name: SECTOR_ALERT_TEMPLATE.name, language: SECTOR_ALERT_TEMPLATE.language, category: "UTILITY",
+    components: [{ type: "BODY", text: SECTOR_ALERT_TEMPLATE.text, example: { body_text: [[SECTOR_ALERT_TEMPLATE.example]] } }],
+  }) }).catch(() => null);
+  return created?.ok ? "PENDING" : "NOT_FOUND";
+}
+
+// Clientes de un sector a quienes avisar: todos los de la planilla con ese sector, menos cortados / retirados / suspendidos / de baja, con teléfono válido,
+// y una sola vez por teléfono (el que tiene dos servicios recibe un solo aviso). Sin importar si ya pagó o si tiene otra fecha de pago.
+function sectorAlertRecipients(rows, sector, now = new Date()) {
+  const parsed = billingEligibilityFromRows(rows, now, new Set(), { includeSuspended: true });
+  if (!parsed.ok) return { ok: false, error: parsed.error, recipients: [], excluded: [] };
+  const wanted = cyberNormalize(sector);
+  const recipients = [];
+  const excluded = [];
+  const seen = new Set();
+  for (const item of [...parsed.eligible, ...parsed.excluded]) {
+    if (cyberNormalize(item.sector) !== wanted) continue;
+    let reason = null;
+    if (BILLING_CUT_PATTERN.test(item.accountStatus) || BILLING_CUT_PATTERN.test(item.monthStatus)) reason = "cortado_o_suspendido";
+    else if (!/^56\d{9}$/.test(item.phone)) reason = "telefono_invalido";
+    else if (seen.has(item.phone)) reason = "telefono_repetido";
+    if (reason) { excluded.push({ name: item.customerName, reason }); continue; }
+    seen.add(item.phone);
+    recipients.push({ phone: item.phone, name: item.customerName });
+  }
+  return { ok: true, recipients, excluded };
+}
+
+async function processSectorAlertJobs(env) {
+  await ensureSectorAlertTables(env);
+  const job = await env.DB.prepare("SELECT * FROM sector_alert_jobs WHERE status IN ('pending','sending') ORDER BY id LIMIT 1").first();
+  if (!job) return { ok: true, idle: true };
+  const status = await sectorAlertTemplateStatus(env, true).catch(() => "UNAVAILABLE");
+  if (status !== "APPROVED") return { ok: true, waiting: true, template: status, jobId: job.id };
+  let source;
+  try { source = await fetchFreshBillingSource(env); } catch (error) { return { ok: false, jobId: job.id, error: String(error?.message || error) }; }
+  const plan = sectorAlertRecipients(source.rows, job.sector);
+  if (!plan.ok) return { ok: false, jobId: job.id, error: plan.error };
+  await env.DB.prepare("UPDATE sector_alert_jobs SET status = 'sending', excluded = ? WHERE id = ?").bind(plan.excluded.length, job.id).run();
+  const credentials = await getWhatsAppCredentials(env);
+  const endpoint = `https://graph.facebook.com/v25.0/${encodeURIComponent(credentials.phoneNumberId)}/messages`;
+  let attempted = 0;
+  for (const person of plan.recipients) {
+    const done = await env.DB.prepare("SELECT 1 AS found FROM sector_alert_sends WHERE job_id = ? AND phone = ?").bind(job.id, person.phone).first();
+    if (done) continue;
+    if (attempted >= SECTOR_ALERT_MAX_PER_RUN) break;
+    attempted += 1;
+    const response = await fetch(endpoint, {
+      method: "POST",
+      headers: { authorization: `Bearer ${credentials.accessToken}`, "content-type": "application/json" },
+      body: JSON.stringify({ messaging_product: "whatsapp", recipient_type: "individual", to: person.phone, type: "template",
+        template: { name: SECTOR_ALERT_TEMPLATE.name, language: { code: SECTOR_ALERT_TEMPLATE.language },
+          components: [{ type: "body", parameters: [{ type: "text", text: job.sector_label }] }] } }),
+    }).catch(() => null);
+    const payload = response ? await response.json().catch(() => ({})) : {};
+    const messageId = payload.messages?.[0]?.id || null;
+    if (messageId) await saveWhatsAppStatus(env, { messageId, recipient: person.phone, status: "accepted" }).catch(() => null);
+    await env.DB.prepare("INSERT OR IGNORE INTO sector_alert_sends (job_id, phone, customer_name, status, message_id, error) VALUES (?, ?, ?, ?, ?, ?)")
+      .bind(job.id, person.phone, person.name, messageId ? "accepted" : "failed", messageId, messageId ? null : String(payload.error?.message || "sin respuesta de Meta").slice(0, 200)).run();
+  }
+  const totals = await env.DB.prepare("SELECT SUM(status = 'accepted') AS sent, SUM(status = 'failed') AS failed, COUNT(*) AS total FROM sector_alert_sends WHERE job_id = ?").bind(job.id).first();
+  const finished = Number(totals?.total || 0) >= plan.recipients.length;
+  await env.DB.prepare("UPDATE sector_alert_jobs SET sent = ?, failed = ?, status = ?, finished_at = CASE WHEN ? THEN datetime('now') ELSE NULL END WHERE id = ?")
+    .bind(Number(totals?.sent || 0), Number(totals?.failed || 0), finished ? "done" : "sending", finished ? 1 : 0, job.id).run();
+  return { ok: true, jobId: job.id, attempted, sent: Number(totals?.sent || 0), failed: Number(totals?.failed || 0), finished };
+}
+
 async function syncBillingAutomationTemplates(env, createMissing = false) {
   const credentials = await getWhatsAppCredentials(env);
   if (!credentials.accessToken || !credentials.wabaId) return { ok: false, error: "Faltan credenciales WABA.", templates: [] };
@@ -7499,11 +7600,12 @@ export default {
       // Crea (si falta) la plantilla de recordatorio v2 y refresca su estado de aprobación en Meta.
       const reminderV2 = await manualReminderV2Status(env, true).catch(() => "UNAVAILABLE");
       const phoneReconcile = await reconcileWhatsAppPhoneNumber(env, await getWhatsAppCredentials(env)).catch(() => null);
+      const sectorAlerts = await processSectorAlertJobs(env).catch((error) => ({ ok: false, error: String(error?.message || error) }));
       // Los avisos en cola por el espaciado de 90 s solo se despachaban al llegar otro webhook de Meta; en una
       // hora tranquila podían quedar horas sin salir. La corrida de 10 minutos también vacía la cola.
       const flushed = await flushQueuedStaffNotifications(env).catch((error) => ({ ok: false, error: String(error?.message || error) }));
       const expired = await expireStaleConversationState(env).then(() => ({ ok: true })).catch((error) => ({ ok: false, error: String(error?.message || error) }));
-      return Response.json({ ...result, takeover, digest, morning, reminderV2, phoneReconcile, flushed, expired }, { status: result.ok ? 200 : 502 });
+      return Response.json({ ...result, takeover, digest, morning, reminderV2, phoneReconcile, sectorAlerts, flushed, expired }, { status: result.ok ? 200 : 502 });
     }
 
     if (url.pathname === "/api/billing/automation" && request.method === "GET") {
