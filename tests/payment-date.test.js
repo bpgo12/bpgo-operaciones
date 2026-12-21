@@ -65,7 +65,7 @@ assert.match(source, /CREATE TABLE IF NOT EXISTS billing_other_date_phones/);
 
 // --- Cableado: el contexto marca al cliente; la respuesta va antes del link de pago; excepción escala; prompt con la regla
 assert.match(source, /otherPaymentDate = billingOtherDatePhoneKeys\(env\)\.has\(phoneKey\) \|\| \(await billingExtraOtherDatePhoneKeys\(env\)\)\.has\(phoneKey\)/);
-assert.match(source, /return \{ history, customer, faq, hasPendingReceipt: Boolean\(pendingReceipt\), otherPaymentDate \}/);
+assert.match(source, /return \{ history, customer, faq, hasPendingReceipt: Boolean\(pendingReceipt\), otherPaymentDate, sectorIncident \}/);
 const hook = source.indexOf("paymentDateQuestion(inboundMessage?.text)");
 const linkRule = source.indexOf("if (isPaymentLinkRequest(inboundMessage?.text))");
 assert.ok(hook > 0 && linkRule > hook, "la regla de fecha de pago va antes del link de pago");
