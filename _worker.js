@@ -457,6 +457,17 @@ function contractedPlanForPhone(state, wanted) {
   return null;
 }
 
+// Sector del cliente según la planilla de cobranza (para saber si su sector tiene una falla activa).
+function sectorForPhone(state, wanted) {
+  if (!wanted) return null;
+  for (const customer of Array.isArray(state?.billingCustomers) ? state.billingCustomers : []) {
+    const candidate = normalizeComparablePhone(customer.phone || customer.whatsapp || customer.telefono || "");
+    const sector = String(customer.sector || "").trim();
+    if (candidate && candidate === wanted && sector) return sector;
+  }
+  return null;
+}
+
 async function findCustomerForWhatsApp(env, phone, fallbackName) {
   const row = await env.DB.prepare("SELECT data FROM app_state WHERE id = 'main'").first().catch(() => null);
   const state = row?.data ? JSON.parse(row.data) : null;
@@ -482,6 +493,7 @@ async function findCustomerForWhatsApp(env, phone, fallbackName) {
       name: customer.customerName || customer.name || fallbackName || null,
       address: customer.address || customer.direccion || null,
       plan: contractedPlanForPhone(state, wanted),
+      sector: sectorForPhone(state, wanted),
       balance: hasExplicitBalance ? Number(rawBalance) : null,
       dueDate: customer.dueDate || customer.vencimiento || null,
       paymentStatus: status || null,
@@ -505,6 +517,7 @@ async function findCustomerForWhatsApp(env, phone, fallbackName) {
         name: customer.name || customer.client || fallbackName || null,
         address: customer.address || customer.direccion || null,
         plan: contractedPlanForPhone(state, wanted),
+        sector: sectorForPhone(state, wanted),
         balance: hasExplicitBalance ? Number(rawBalance) : null,
         dueDate: customer.dueDate || customer.vencimiento || null,
         paymentStatus: status || null,
@@ -1005,6 +1018,36 @@ async function getBotFaqText(env) {
   return items.map((item) => `${item.key}: ${item.value}`).join("\n");
 }
 
+// Falla masiva en un sector (2026-12-21, nodo Peleco): mientras esté activa, quien escribe por un problema de internet desde ese sector recibe un texto
+// fijo en vez del diagnóstico de luces y reinicio. Se activa con una fila en sector_incidents (active = 1) y se apaga con active = 0.
+async function activeSectorIncident(env, sector) {
+  const wanted = cyberNormalize(sector);
+  if (!wanted) return null;
+  try {
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS sector_incidents (id INTEGER PRIMARY KEY AUTOINCREMENT, sector TEXT NOT NULL, sector_label TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT (datetime('now')), ended_at TEXT)").run();
+    const rows = (await env.DB.prepare("SELECT sector, sector_label FROM sector_incidents WHERE active = 1").all()).results || [];
+    const found = rows.find((row) => cyberNormalize(row.sector) === wanted);
+    return found ? { sector: found.sector, label: found.sector_label } : null;
+  } catch {
+    return null;
+  }
+}
+const SECTOR_INCIDENT_MARKER = "falla en la red del sector";
+function sectorIncidentReply(label, alreadyInformed) {
+  return alreadyInformed
+    ? `Seguimos trabajando en la falla del sector ${label}. Apenas se normalice te avisamos. 🙏`
+    : `Sabemos que hay una ${SECTOR_INCIDENT_MARKER} ${label} que está afectando el internet de varios clientes. Nuestro equipo ya está trabajando para solucionarla y te avisaremos cuando se normalice. Disculpa las molestias. 🙏`;
+}
+// Mensaje de un cliente que reporta un problema de internet (y no pide otra cosa: visita, baja, cambio de plan, pagos).
+function reportsInternetFault(text) {
+  const t = cyberNormalize(text);
+  if (!t || t.length > 300) return false;
+  // Pide otra cosa (visita, baja, plan, pagos) o habla de descuentos por días sin servicio, de la TV o de la app: sigue el flujo normal.
+  if (/\b(visita|tecnico|dar de baja|darme de baja|baja del servicio|cancelar|cambiar de plan|cambio de plan|pago|pagar|pague|comprobante|transferi|deposit|boleta|factura|saldo|deuda|descuento|cobr\w*|mes pasado|dias sin|aplicacion|tv|tele|television|canales)\b/.test(t)) return false;
+  return /\b(sin internet|sin servicio|sin conexion|sin senal|no tengo internet|no hay internet|no funciona (el )?(internet|wifi)|se cae|se corta|se cortan|intermitente|intermitencia|intermitentes|no navega|lent[oa])\b/.test(t)
+    || /\b(internet|wifi|conexion|senal)\b.{0,40}\b(mal|malo|mala|malisimo|pesimo|caido|caida|botado|botada|lento|lenta)\b/.test(t);
+}
+
 async function buildBotContext(env, phone, fallbackName) {
   await ensureWhatsAppInboxTable(env);
   // Cuando un operador reactiva explícitamente el bot, no se le muestra al modelo el historial
@@ -1036,7 +1079,8 @@ async function buildBotContext(env, phone, fallbackName) {
   // Cliente con otra fecha de pago (marcado de color en la planilla, lista BILLING_DEFER_PHONES): al resto se le dice "del 1 al 10".
   const phoneKey = String(phone || "").replace(/\D/g, "").slice(-8);
   const otherPaymentDate = billingOtherDatePhoneKeys(env).has(phoneKey) || (await billingExtraOtherDatePhoneKeys(env)).has(phoneKey);
-  return { history, customer, faq, hasPendingReceipt: Boolean(pendingReceipt), otherPaymentDate };
+  const sectorIncident = await activeSectorIncident(env, customer?.sector);
+  return { history, customer, faq, hasPendingReceipt: Boolean(pendingReceipt), otherPaymentDate, sectorIncident };
 }
 
 async function fetchWhatsAppMediaBytes(credentials, mediaId) {
@@ -2661,6 +2705,12 @@ async function callBotResponder(env, context, inboundMessage, media) {
   if (inboundMessage?.type !== "image" && inboundMessage?.type !== "document" && !alreadyPaidClaim && customerStatesPaymentPending(inboundBurstText(context.history, inboundMessage?.text))) {
     return { action: "escalate", text: "Ya te comunico con un agente de BPGO, en breve te responde por acá. 🙌", reason: "El cliente indica que tiene el pago pendiente (posible aviso de plazo o fecha de pago): lo resuelve una persona." };
   }
+  // Falla masiva en su sector: texto fijo (primero completo, después corto) en vez de pedirle luces y reinicio.
+  if (!media && inboundMessage?.type !== "image" && inboundMessage?.type !== "document" && !alreadyPaidClaim && context.sectorIncident && reportsInternetFault(inboundMessage?.text)) {
+    const recent = Date.now() - 6 * 3600000;
+    const alreadyInformed = (context.history || []).some((item) => item.direction !== "inbound" && String(item.message_text || "").includes(SECTOR_INCIDENT_MARKER) && Date.parse(item.created_at) >= recent);
+    return { action: "reply", text: sectorIncidentReply(context.sectorIncident.label, alreadyInformed) };
+  }
   // "¿Cuántos megas tengo?": se contesta con el plan de la planilla, sin mezclarlo con el diagnóstico.
   if (!media && inboundMessage?.type !== "image" && inboundMessage?.type !== "document" && context.customer?.plan && planSpeedQuestion(inboundMessage?.text)) {
     return { action: "reply", text: planSpeedReply(context.customer.plan, inboundMessage?.text) };
@@ -2709,6 +2759,7 @@ async function callBotResponder(env, context, inboundMessage, media) {
     const details = [
       context.customer.address ? `dirección ${context.customer.address}` : null,
       context.customer.plan ? `plan contratado ${context.customer.plan}` : null,
+      context.sectorIncident ? `FALLA ACTIVA en su sector (${context.sectorIncident.label}): ya se le informó; NO le pidas luces, reinicio ni dispositivos y NO registres visita por esa falla; di que el equipo está trabajando y se le avisará` : null,
       context.otherPaymentDate ? "fecha de pago acordada aparte: NO le digas que paga del 1 al 10 ni le confirmes otra fecha, usa escalate si pregunta por ella" : null,
       !billingTopic ? "datos de cobranza omitidos: el cliente no consultó por pagos, NO menciones saldo, deuda ni estado de pago"
         : context.customer.billingAuthoritative && balanceText ? `saldo registrado ${balanceText}` : "saldo no disponible para confirmación automática",
