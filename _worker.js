@@ -5316,6 +5316,7 @@ const SECTOR_ALERT_TEMPLATE = {
   example: "Peleco",
 };
 const SECTOR_ALERT_MAX_PER_RUN = 40;
+let lastSectorAlertCheckMs = 0;
 
 async function ensureSectorAlertTables(env) {
   await env.DB.prepare(`CREATE TABLE IF NOT EXISTS sector_alert_jobs (
@@ -7355,6 +7356,8 @@ export default {
       const takeoverTask = takeOverUnansweredHumanChats(env).then(() => resumeAfterHoursChats(env))
         .then(() => runBillingAutomationIfDue(env))
         .then(() => { if (Date.now() - lastReminderV2CheckMs < 10 * 60 * 1000) return null; lastReminderV2CheckMs = Date.now(); return manualReminderV2Status(env, true); })
+        // Avisos por sector pendientes: la corrida de GitHub tarda horas, así que también se revisan aquí (máx. cada 2 min; sin avisos es una sola consulta).
+        .then(() => { if (Date.now() - lastSectorAlertCheckMs < 2 * 60 * 1000) return null; lastSectorAlertCheckMs = Date.now(); return processSectorAlertJobs(env); })
         .catch(() => null);
       if (ctx?.waitUntil) { ctx.waitUntil(botTask); ctx.waitUntil(flushTask); ctx.waitUntil(takeoverTask); } else { await botTask; await flushTask; await takeoverTask; }
       return Response.json({ ok: true, received: statuses.length, messagesSaved, manualEchoesSaved });
@@ -7587,6 +7590,7 @@ export default {
       if (!oidc) return Response.json({ ok: false, error: "Ejecución automática no autorizada." }, { status: 401 });
       await reconcileWhatsAppPhoneNumber(env, await getWhatsAppCredentials(env));
       const result = await runBillingAutomation(env);
+      await processSectorAlertJobs(env).catch(() => null);
       return Response.json(result, { status: result.ok || result.skipped || result.blocked ? 200 : 502 });
     }
 

@@ -64,4 +64,6 @@ assert.match(worker, /category: "UTILITY",\s*components: \[\{ type: "BODY", text
 assert.match(worker, /if \(status !== "APPROVED"\) \{[\s\S]{0,300}return \{ ok: true, waiting: true/, "no envía hasta que Meta apruebe la plantilla");
 assert.match(worker, /sectorAlerts = await processSectorAlertJobs\(env\)/);
 assert.match(worker, /UNIQUE\(job_id, phone\)/, "un solo aviso por teléfono y aviso");
+assert.match(worker, /lastSectorAlertCheckMs < 2 \* 60 \* 1000\) return null;[\s\S]{0,80}processSectorAlertJobs\(env\)/, "también se revisa desde el webhook de WhatsApp");
+assert.match(worker, /await runBillingAutomation\(env\);\s*await processSectorAlertJobs\(env\)/);
 console.log("sector-alert tests passed");
