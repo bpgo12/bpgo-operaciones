@@ -5372,7 +5372,10 @@ async function processSectorAlertJobs(env) {
   const job = await env.DB.prepare("SELECT * FROM sector_alert_jobs WHERE status IN ('pending','sending') ORDER BY id LIMIT 1").first();
   if (!job) return { ok: true, idle: true };
   const status = await sectorAlertTemplateStatus(env, true).catch(() => "UNAVAILABLE");
-  if (status !== "APPROVED") return { ok: true, waiting: true, template: status, jobId: job.id };
+  if (status !== "APPROVED") {
+    await env.DB.prepare("UPDATE sector_alert_jobs SET detail = ? WHERE id = ?").bind(`Esperando a Meta: plantilla ${status} (revisada ${new Date().toISOString().slice(0, 16)}Z)`, job.id).run().catch(() => null);
+    return { ok: true, waiting: true, template: status, jobId: job.id };
+  }
   let source;
   try { source = await fetchFreshBillingSource(env); } catch (error) { return { ok: false, jobId: job.id, error: String(error?.message || error) }; }
   const plan = sectorAlertRecipients(source.rows, job.sector);

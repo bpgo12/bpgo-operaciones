@@ -61,7 +61,7 @@ assert.equal(context.api.sectorAlertRecipients([["x"]], "Peleco").ok, false, "pl
 assert.match(worker, /name: "aviso_falla_sector_bpgo"/);
 assert.match(worker, /falla en la red del sector \{\{1\}\} que puede estar afectando tu servicio de internet/);
 assert.match(worker, /category: "UTILITY",\s*components: \[\{ type: "BODY", text: SECTOR_ALERT_TEMPLATE\.text, example: \{ body_text: \[\[SECTOR_ALERT_TEMPLATE\.example\]\] \} \}\]/);
-assert.match(worker, /if \(status !== "APPROVED"\) return \{ ok: true, waiting: true/, "no envía hasta que Meta apruebe la plantilla");
+assert.match(worker, /if \(status !== "APPROVED"\) \{[\s\S]{0,300}return \{ ok: true, waiting: true/, "no envía hasta que Meta apruebe la plantilla");
 assert.match(worker, /sectorAlerts = await processSectorAlertJobs\(env\)/);
 assert.match(worker, /UNIQUE\(job_id, phone\)/, "un solo aviso por teléfono y aviso");
 console.log("sector-alert tests passed");
