@@ -66,4 +66,6 @@ assert.match(worker, /sectorAlerts = await processSectorAlertJobs\(env\)/);
 assert.match(worker, /UNIQUE\(job_id, phone\)/, "un solo aviso por teléfono y aviso");
 assert.match(worker, /lastSectorAlertCheckMs < 2 \* 60 \* 1000\) return null;[\s\S]{0,80}processSectorAlertJobs\(env\)/, "también se revisa desde el webhook de WhatsApp");
 assert.match(worker, /await runBillingAutomation\(env\);\s*await processSectorAlertJobs\(env\)/);
+assert.match(worker, /Number\(payload\.error\?\.code\) === 130429\) break;/, "un límite de velocidad no cuenta como fallo: se reintenta");
+assert.match(worker, /setTimeout\(resolve, SECTOR_ALERT_PAUSE_MS\)/);
 console.log("sector-alert tests passed");

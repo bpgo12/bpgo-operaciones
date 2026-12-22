@@ -5366,7 +5366,8 @@ const SECTOR_ALERT_TEMPLATE = {
   text: "Hola 👋 Te informamos que estamos presentando una falla en la red del sector {{1}} que puede estar afectando tu servicio de internet. Nuestro equipo ya está trabajando para solucionarla y te avisaremos cuando se normalice. Disculpa las molestias. BP GO",
   example: "Peleco",
 };
-const SECTOR_ALERT_MAX_PER_RUN = 40;
+const SECTOR_ALERT_MAX_PER_RUN = 15; // tandas chicas y pausadas: la tarea en segundo plano tiene tiempo limitado
+const SECTOR_ALERT_PAUSE_MS = 1200;
 let lastSectorAlertCheckMs = 0;
 
 async function ensureSectorAlertTables(env) {
@@ -5441,6 +5442,7 @@ async function processSectorAlertJobs(env) {
     if (done) continue;
     if (attempted >= SECTOR_ALERT_MAX_PER_RUN) break;
     attempted += 1;
+    if (attempted > 1) await new Promise((resolve) => setTimeout(resolve, SECTOR_ALERT_PAUSE_MS));
     const response = await fetch(endpoint, {
       method: "POST",
       headers: { authorization: `Bearer ${credentials.accessToken}`, "content-type": "application/json" },
@@ -5450,12 +5452,16 @@ async function processSectorAlertJobs(env) {
     }).catch(() => null);
     const payload = response ? await response.json().catch(() => ({})) : {};
     const messageId = payload.messages?.[0]?.id || null;
+    // 2026-12-22: Meta cortó el primer aviso a los 21 envíos seguidos (130429, límite de velocidad). Eso no es un fallo del destinatario: no se
+    // anota, se detiene la tanda y el resto se reintenta en la próxima revisión.
+    if (!messageId && Number(payload.error?.code) === 130429) break;
     if (messageId) await saveWhatsAppStatus(env, { messageId, recipient: person.phone, status: "accepted" }).catch(() => null);
     await env.DB.prepare("INSERT OR IGNORE INTO sector_alert_sends (job_id, phone, customer_name, status, message_id, error) VALUES (?, ?, ?, ?, ?, ?)")
       .bind(job.id, person.phone, person.name, messageId ? "accepted" : "failed", messageId, messageId ? null : String(payload.error?.message || "sin respuesta de Meta").slice(0, 200)).run();
   }
   const totals = await env.DB.prepare("SELECT SUM(status = 'accepted') AS sent, SUM(status = 'failed') AS failed, COUNT(*) AS total FROM sector_alert_sends WHERE job_id = ?").bind(job.id).first();
   const finished = Number(totals?.total || 0) >= plan.recipients.length;
+  if (finished) await env.DB.prepare("UPDATE sector_alert_jobs SET detail = 'Enviado' WHERE id = ?").bind(job.id).run().catch(() => null);
   await env.DB.prepare("UPDATE sector_alert_jobs SET sent = ?, failed = ?, status = ?, finished_at = CASE WHEN ? THEN datetime('now') ELSE NULL END WHERE id = ?")
     .bind(Number(totals?.sent || 0), Number(totals?.failed || 0), finished ? "done" : "sending", finished ? 1 : 0, job.id).run();
   return { ok: true, jobId: job.id, attempted, sent: Number(totals?.sent || 0), failed: Number(totals?.failed || 0), finished };
