@@ -5647,6 +5647,73 @@ async function runBillingAutomation(env, options = {}) {
   return { ok: failed === 0, month, stage, eligible: parsed.eligible.length, excluded: parsed.excluded.length, sent, failed, templates: templateState.templates };
 }
 
+// ===== Aviso y corte de diciembre reprogramados (Carlos, 2026-12-23) =====
+// El token de WhatsApp venció y el aviso del día 23 no salió. Orden: aviso el 24 y corte ese día a las 09:30. El reloj son los routers MikroTik (consultan
+// cada pocos segundos) y los webhooks; cada llamada manda una tanda corta, reservando cada teléfono antes de enviar (nunca dos veces).
+const DECEMBER_NOTICE = {
+  month: "2026-12",
+  from: Date.parse("2026-12-24T08:30:00-03:00"),
+  until: Date.parse("2026-12-24T12:00:00-03:00"),
+  cutAt: Date.parse("2026-12-24T09:30:00-03:00"),
+  batch: 6, // pocas por llamada: Cloudflare corta las tareas en segundo plano a los 30 s
+};
+// Imágenes o documentos que llegaron con el bot caído pueden ser comprobantes sin revisar: a esos teléfonos no se les corta automáticamente.
+const BOT_OUTAGE_SINCE = "2026-12-22T15:00";
+let lastDecemberNoticeMs = 0;
+
+async function runDecemberNotice(env, now = new Date()) {
+  const at = now.getTime();
+  if (at < DECEMBER_NOTICE.from || at >= DECEMBER_NOTICE.until) return null;
+  if (at - lastDecemberNoticeMs < 20000) return null;
+  lastDecemberNoticeMs = at;
+  await ensureBillingAutomationTables(env);
+  const month = DECEMBER_NOTICE.month;
+  const done = await env.DB.prepare("SELECT 1 AS found FROM billing_automation_runs WHERE billing_month = ? AND stage = 'day23' AND status = 'completed' LIMIT 1").bind(month).first();
+  if (done) return null;
+  if (!(await claimInboundMessageForBot(env, `december-notice:${Math.floor(at / 30000)}`))) return null; // una tanda cada 30 s entre todas las instancias
+  const templateState = await syncBillingAutomationTemplates(env, false);
+  const template = (templateState.templates || []).find((item) => item.stage === "day23");
+  if (!templateState.ok || template?.status !== "APPROVED") return { ok: false, blocked: true, template: template?.status || "NOT_FOUND" };
+  const source = await fetchFreshBillingSource(env);
+  const parsed = billingEligibilityFromRows(source.rows, now);
+  if (!parsed.ok) return { ok: false, error: parsed.error };
+  const lateDates = await billingExtraOtherDatePhoneKeys(env); // todas las registradas pagan el 24 o después
+  const eligible = parsed.eligible.filter((item) => !lateDates.has(item.phone.slice(-8)));
+  // Un envío que quedó a medias no se repite; se marca fallido para que no bloquee el corte.
+  await env.DB.prepare("UPDATE billing_automation_sends SET status = 'failed', error_message = 'sin confirmación de Meta' WHERE billing_month = ? AND stage = 'day23' AND is_test = 0 AND status = 'pending' AND updated_at < datetime('now', '-5 minutes')").bind(month).run();
+  let attempted = 0;
+  let remaining = 0;
+  for (const item of eligible) {
+    const previous = await env.DB.prepare("SELECT status FROM billing_automation_sends WHERE billing_month = ? AND stage = 'day23' AND phone = ? AND is_test = 0").bind(month, item.phone).first();
+    if (previous) continue;
+    if (attempted >= DECEMBER_NOTICE.batch) { remaining += 1; continue; }
+    await env.DB.prepare(`INSERT INTO billing_suspension_queue (billing_month,phone,customer_id,customer_name,sector,plan,amount,status,created_at,updated_at)
+      VALUES (?,?,?,?,?,?,?,'pending',datetime('now'),datetime('now'))
+      ON CONFLICT(billing_month,phone) DO UPDATE SET amount=excluded.amount,updated_at=datetime('now')`)
+      .bind(month, item.phone, item.customerId, item.customerName, item.sector, item.plan, item.amount).run();
+    const claim = await env.DB.prepare(`INSERT OR IGNORE INTO billing_automation_sends
+      (billing_month,stage,phone,customer_id,customer_name,amount,template_name,status,is_test,created_at,updated_at)
+      VALUES (?,'day23',?,?,?,?,?,'pending',0,datetime('now'),datetime('now'))`)
+      .bind(month, item.phone, item.customerId, item.customerName, item.amount, template.name).run();
+    if (!claim.meta?.changes) continue;
+    attempted += 1;
+    const result = await sendBillingAutomationTemplate(env, "day23", item.phone);
+    if (!result.ok && Number(result.errorCode) === 130429) { // límite de velocidad: se suelta y se reintenta en la próxima tanda
+      await env.DB.prepare("DELETE FROM billing_automation_sends WHERE billing_month = ? AND stage = 'day23' AND phone = ? AND is_test = 0").bind(month, item.phone).run();
+      remaining += 1;
+      break;
+    }
+    await env.DB.prepare("UPDATE billing_automation_sends SET status=?,message_id=?,error_code=?,error_message=?,updated_at=datetime('now') WHERE billing_month=? AND stage='day23' AND phone=? AND is_test=0")
+      .bind(result.ok ? "accepted" : "failed", result.messageId, result.errorCode ? String(result.errorCode) : null, result.error, month, item.phone).run();
+  }
+  if (remaining > 0) return { ok: true, attempted, remaining };
+  const totals = await env.DB.prepare("SELECT SUM(status IN ('accepted','sent','delivered','read')) AS sent, SUM(status = 'failed') AS failed, SUM(status = 'pending') AS pending FROM billing_automation_sends WHERE billing_month = ? AND stage = 'day23' AND is_test = 0").bind(month).first();
+  if (Number(totals?.pending || 0) > 0) return { ok: true, attempted, remaining: 0 };
+  await env.DB.prepare("INSERT INTO billing_automation_runs (billing_month,stage,status,eligible_count,excluded_count,sent_count,failed_count,details) VALUES (?,'day23','completed',?,?,?,?,'Aviso reprogramado al 24')")
+    .bind(month, eligible.length, parsed.excluded.length, Number(totals?.sent || 0), Number(totals?.failed || 0)).run();
+  return { ok: true, attempted, completed: true, sent: Number(totals?.sent || 0), failed: Number(totals?.failed || 0) };
+}
+
 // GitHub Actions ejecuta los "cron" con retrasos de horas (2026-10-18: ~3 h; 2026-10-19: ~6 h) y a veces los omite, y la cobranza
 // automática dependía solo de eso: el recordatorio del día 20 no salía. Respaldo: los webhooks de WhatsApp (llegan todo el día)
 // disparan la cobranza del día si ya es hora (10:15 a 19:30 Chile), hoy toca etapa y aún no hay una corrida completa. Es
@@ -6702,7 +6769,9 @@ function sqliteUtcMs(text) {
 // Solo se corta de día: entre las 10:00 y las 20:30 (hora de Chile).
 function inServiceCutWindow(now) {
   const minutes = chileClock(now).minutes;
-  return minutes >= 10 * 60 && minutes < 20 * 60 + 30;
+  // 2026-12-24: Carlos pidió cortar a las 09:30 (normalmente desde las 10:00).
+  const opens = now.getTime() >= DECEMBER_NOTICE.from && now.getTime() < DECEMBER_NOTICE.until ? 9 * 60 + 30 : 10 * 60;
+  return minutes >= opens && minutes < 20 * 60 + 30;
 }
 
 async function disableSmartOltOnu(env, externalId) {
@@ -6724,6 +6793,10 @@ async function computeServiceCutCandidates(env, now = new Date()) {
   // Clientes con fecha de pago acordada posterior al día 23 (tabla billing_other_date_phones): cortarlos el 23 sería cortar a alguien al día con su fecha.
   const lateDatePhones = new Set(((await env.DB.prepare("SELECT phone, pay_day FROM billing_other_date_phones WHERE pay_day >= 23").all().catch(() => null))?.results || [])
     .map((row) => normalizeComparablePhone(row.phone)));
+  const unreviewedMedia = new Set(month === DECEMBER_NOTICE.month
+    ? ((await env.DB.prepare("SELECT DISTINCT phone FROM whatsapp_inbox_messages WHERE direction = 'inbound' AND message_type IN ('image','document') AND created_at >= ?").bind(BOT_OUTAGE_SINCE).all().catch(() => null))?.results || [])
+      .map((row) => normalizeComparablePhone(row.phone))
+    : []);
   const queue = (await env.DB.prepare(`SELECT q.phone, q.customer_name FROM billing_suspension_queue q
     WHERE q.billing_month = ? AND q.status IN ('pending', 'suspended') AND EXISTS (
       SELECT 1 FROM billing_automation_sends s WHERE s.billing_month = q.billing_month AND s.stage = 'day23' AND s.phone = q.phone AND s.is_test = 0
@@ -6743,6 +6816,7 @@ async function computeServiceCutCandidates(env, now = new Date()) {
     if (entry.monthStatus === "PAGADO") { skip(entry.name, "ya pagó", entry.key); continue; }
     if (entry.monthStatus && !/SUSPEND/.test(entry.monthStatus)) { skip(entry.name, `el mes figura ${entry.monthStatus}`, entry.key); continue; }
     if (excluded.has(entry.key) || excluded.has(entry.deviceKey)) { skip(entry.name, "en la lista de excluidos", entry.key); continue; }
+    if (unreviewedMedia.has(phone)) { skip(entry.name, "mandó una imagen o documento con el bot caído: revisar si es su comprobante", entry.key); continue; }
     if (lateDatePhones.has(phone)) { skip(entry.name, "su fecha de pago acordada es el 23 o después", entry.key); continue; }
     const review = await env.DB.prepare("SELECT 1 AS found FROM receipt_payment_log WHERE phone LIKE ? AND decision = 'review' AND registered = 0 AND created_at > datetime('now', '-3 days') LIMIT 1")
       .bind(`%${entry.phone}`).first().catch(() => null);
@@ -6786,13 +6860,14 @@ async function createServiceCutPlanIfDue(env, month, now) {
   const lastMs = sqliteUtcMs(last?.at);
   if (!Number.isFinite(lastMs)) return null;
   const nowMs = now.getTime();
-  if (nowMs < lastMs + SERVICE_CUT_DELAY_MS - SERVICE_CUT_LEAD_MS) return null;
+  const fixedCutAt = month === DECEMBER_NOTICE.month && day === 24 ? DECEMBER_NOTICE.cutAt : null;
+  if (nowMs < (fixedCutAt ? fixedCutAt - SERVICE_CUT_LEAD_MS : lastMs + SERVICE_CUT_DELAY_MS - SERVICE_CUT_LEAD_MS)) return null;
   if (smartOltBase(env)) await refreshSmartOltOnus(env).catch(() => null);
   const computed = await computeServiceCutCandidates(env, now).catch(() => null);
   if (!computed?.ok) return null; // la planilla no respondió: se reintenta en el siguiente latido
   const total = computed.cut.length;
   const status = total === 0 ? "done" : total > serviceCutMax(env) ? "blocked" : "announced";
-  const cutAt = Math.max(lastMs + SERVICE_CUT_DELAY_MS, nowMs + SERVICE_CUT_LEAD_MS);
+  const cutAt = Math.max(fixedCutAt || lastMs + SERVICE_CUT_DELAY_MS, nowMs + SERVICE_CUT_LEAD_MS);
   const created = await env.DB.prepare("INSERT OR IGNORE INTO service_cut_plans (month, status, cut_at, summary) VALUES (?, ?, ?, ?)")
     .bind(month, status, cutAt, JSON.stringify({ skipped: computed.skipped.map((item) => ({ name: item.name, reason: item.reason })) })).run();
   if (!created?.meta?.changes) return null; // otro latido ya lo creó
@@ -6965,6 +7040,7 @@ async function handleServiceControlRoute(request, env, url, ctx) {
       if (ctx?.waitUntil) {
         ctx.waitUntil(maybeReconcileServices(env).catch(() => null));
         ctx.waitUntil(maybeAdvanceServiceCut(env).catch(() => null));
+        ctx.waitUntil(runDecemberNotice(env).catch(() => null));
       }
       const rows = (await env.DB.prepare("SELECT id, action, username, target_profile FROM service_actions WHERE system = 'mikrotik' AND node = ? AND status = 'pending' ORDER BY id LIMIT 20").bind(node).all()).results || [];
       const safe = (value) => /^[A-Za-z0-9._ À-ÿ-]+$/.test(String(value || "")) && !/^\s|\s$/.test(String(value || ""));
@@ -7434,6 +7510,7 @@ export default {
         .then(() => { if (Date.now() - lastReminderV2CheckMs < 10 * 60 * 1000) return null; lastReminderV2CheckMs = Date.now(); return manualReminderV2Status(env, true); })
         // Avisos por sector pendientes: la corrida de GitHub tarda horas, así que también se revisan aquí (máx. cada 2 min; sin avisos es una sola consulta).
         .then(() => { if (Date.now() - lastSectorAlertCheckMs < 2 * 60 * 1000) return null; lastSectorAlertCheckMs = Date.now(); return processSectorAlertJobs(env); })
+        .then(() => runDecemberNotice(env))
         .catch(() => null);
       if (ctx?.waitUntil) { ctx.waitUntil(botTask); ctx.waitUntil(flushTask); ctx.waitUntil(takeoverTask); } else { await botTask; await flushTask; await takeoverTask; }
       return Response.json({ ok: true, received: statuses.length, messagesSaved, manualEchoesSaved });
