@@ -68,11 +68,12 @@ async function getWhatsAppCredentials(env) {
     storedToken = await decryptCredential(stored.access_token_encrypted, env.OPERATIONS_ADMIN_SECRET).catch(() => "");
   }
   return {
-    accessToken: storedToken || String(env.WHATSAPP_ACCESS_TOKEN || "").trim(),
+    // 2026-12-23: el token de la conexión guiada venció a los 60 días (error 190) y bot y cobranza quedaron mudos. Un token de usuario del sistema no vence: si existe, manda.
+    accessToken: String(env.WHATSAPP_SYSTEM_USER_TOKEN || "").trim() || storedToken || String(env.WHATSAPP_ACCESS_TOKEN || "").trim(),
     phoneNumberId: String(stored?.phone_number_id || env.WHATSAPP_PHONE_NUMBER_ID || "").trim(),
     wabaId: String(stored?.waba_id || env.WHATSAPP_WABA_ID || "").trim(),
     connectedAt: stored?.connected_at || null,
-    source: storedToken ? "embedded-signup" : "cloudflare-secrets",
+    source: String(env.WHATSAPP_SYSTEM_USER_TOKEN || "").trim() ? "system-user" : storedToken ? "embedded-signup" : "cloudflare-secrets",
   };
 }
 
