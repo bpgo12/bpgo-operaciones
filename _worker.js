@@ -5559,6 +5559,9 @@ async function reconcileBillingSuspensionQueue(env, month, parsed) {
   }
 }
 
+// Corridas retenidas a la espera de una decisión. 2026-12-23: el token venció y el aviso del día 23 no salió; al reconectar de noche habría salido
+// solo y el corte habría caído el 24. No sale (ni arma corte) hasta que Carlos lo decida.
+const BILLING_HELD_RUNS = new Set(["2026-12:day23"]);
 // 2026-10-23: pausa de la cobranza automática mientras se repara la conexión del número de WhatsApp (todos los envíos fallaban con 133010). Con la pausa,
 // la corrida responde "omitida" sin llamar a Meta ni leer la planilla. Para reanudar: cambiar a false y publicar.
 const BILLING_AUTOMATION_PAUSED = false;
@@ -5571,6 +5574,12 @@ async function runBillingAutomation(env, options = {}) {
   const templateState = await syncBillingAutomationTemplates(env, true);
   if (!stage) return { ok: true, skipped: true, reason: "not_scheduled_day", month, templates: templateState.templates || [] };
   if (!BILLING_AUTOMATION_TEMPLATES[stage]) return { ok: false, error: "Etapa de cobranza inválida." };
+  if (BILLING_HELD_RUNS.has(`${month}:${stage}`)) {
+    const held = (templateState.templates || []).find((item) => item.stage === stage);
+    await env.DB.prepare("INSERT INTO billing_automation_runs (billing_month,stage,status,details) VALUES (?,?,'blocked',?)")
+      .bind(month, stage, `Retenido hasta decisión (plantilla ${held?.status || "NOT_FOUND"})`).run();
+    return { ok: true, skipped: true, reason: "held", month, stage };
+  }
   let source;
   try { source = await fetchFreshBillingSource(env); } catch (error) {
     await env.DB.prepare("INSERT INTO billing_automation_runs (billing_month,stage,status,details) VALUES (?,?,'aborted',?)").bind(month, stage, String(error.message || error)).run();
