@@ -4388,6 +4388,15 @@ async function webpayPaymentIsRegistered(env, phone) {
   return hits.length === 1 && hits[0].reason === "paid";
 }
 
+// Números a los que el equipo pidió no contestar nada automático (tabla bot_muted_phones). Se comparan por los últimos 8 dígitos.
+async function botMutedPhone(env, phone) {
+  const key = String(phone || "").replace(/\D/g, "").slice(-8);
+  if (key.length !== 8) return false;
+  try {
+    await env.DB.prepare("CREATE TABLE IF NOT EXISTS bot_muted_phones (phone TEXT PRIMARY KEY, note TEXT, created_at TEXT DEFAULT (datetime('now')))").run();
+    return Boolean(await env.DB.prepare("SELECT 1 AS found FROM bot_muted_phones WHERE substr(phone, -8) = ?").bind(key).first());
+  } catch { return false; }
+}
 async function runBotForInboundMessages(env, changes) {
   if (String(env.WHATSAPP_BOT_ENABLED || "").toLowerCase() !== "true") return;
   const credentials = await getWhatsAppCredentials(env);
@@ -4406,6 +4415,7 @@ async function runBotForInboundMessages(env, changes) {
       const phone = message.from;
       try {
         if (message.id && !(await claimInboundMessageForBot(env, message.id))) continue;
+        if (await botMutedPhone(env, phone)) continue;
         // Una reacción (👍 a un mensaje nuestro) no tiene texto ni adjunto real que analizar --
         // sin este corte, terminaba llamando a la IA con "(sin texto, ver adjunto)" y a veces
         // respondía algo como "no entendí, ¿me explicas de nuevo?" a un simple emoji.
