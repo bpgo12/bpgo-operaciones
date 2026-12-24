@@ -6993,6 +6993,30 @@ async function processServiceCutBatch(env, plan) {
   await notifyServiceCut(env, "Corte terminado", `Corte del día 23 terminado: ${count("done")} cortados, ${count("skipped")} salvados (pagaron o ya estaban cortados) y ${count("failed")} con error.${unmarked ? ` ATENCIÓN: ${unmarked} no quedaron marcados SUSPENDIDO en la planilla; márcalos a mano (la lista dice cuáles).` : " Todos quedaron marcados SUSPENDIDO en la planilla."} Detalle en Operaciones.`, `${plan.month}:done`);
 }
 
+// Pone SUSPENDIDO a los cortados que quedaron sin marcar: la tarea en segundo plano puede cortarse entre el corte y la escritura de la planilla
+// (2026-12-24: seis quedaron cortados y sin marcar, sin ningún aviso). Se relee la planilla antes: a quien ya pagó no se le pisa el PAGADO.
+const SERVICE_CUT_MARK_REPAIR_BATCH = 2;
+async function repairServiceCutSheetMarks(env, plan, now = new Date()) {
+  const rows = (await env.DB.prepare("SELECT key, name, phone FROM service_cut_items WHERE plan_id = ? AND status = 'done' AND COALESCE(detail, '') NOT LIKE '%planilla:%' AND done_at < datetime('now', '-2 minutes') ORDER BY rowid LIMIT ?")
+    .bind(plan.id, SERVICE_CUT_MARK_REPAIR_BATCH).all()).results || [];
+  if (!rows.length) return 0;
+  const sheet = serviceSheetRows((await fetchFreshBillingSource(env)).rows, now);
+  if (!sheet.ok) return 0;
+  await applyServiceNameAliases(env, sheet.list).catch(() => []);
+  for (const item of rows) {
+    const entry = sheet.list.find((candidate) => candidate.key === item.key && candidate.phone === normalizeComparablePhone(item.phone));
+    let note = "ERROR (no figura en la planilla)";
+    if (entry && entry.monthStatus === "PAGADO") note = "no se marca, ya figura PAGADO";
+    else if (entry && /SUSPEND/.test(entry.monthStatus)) note = "SUSPENDIDO";
+    else if (entry) {
+      const errors = await markServiceCutSuspendedInSheet(env, [item], now).catch((error) => new Map([[item.key, String(error?.message || error).slice(0, 100)]]));
+      note = errors.has(item.key) ? `ERROR (${errors.get(item.key)})` : "SUSPENDIDO";
+    }
+    await env.DB.prepare("UPDATE service_cut_items SET detail = COALESCE(detail, '') || ? WHERE plan_id = ? AND key = ?").bind(` | planilla: ${note}`, plan.id, item.key).run();
+  }
+  return rows.length;
+}
+
 // Un paso del corte: crea el plan, lo ejecuta cuando llega la hora (solo de día) o continúa un corte a medias. Se llama desde el latido de los routers.
 async function advanceServiceCut(env, now = new Date()) {
   if (serviceControlMode(env) !== "cut") return null;
@@ -7011,6 +7035,7 @@ async function advanceServiceCut(env, now = new Date()) {
     return { started: true };
   }
   if (plan.status === "running") await processServiceCutBatch(env, plan);
+  if (plan.status === "running" || plan.status === "done") await repairServiceCutSheetMarks(env, plan, now);
   return null;
 }
 
