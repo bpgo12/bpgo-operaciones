@@ -6756,6 +6756,9 @@ const SERVICE_CUT_BATCH = 6;
 const SERVICE_CUT_DEFAULT_MAX = 150;
 const SERVICE_CUT_TICK_MS = 60 * 1000;
 const MIKROTIK_MORA_PROFILE_NAME = "Moroso";
+// RouterOS distingue mayúsculas en el nombre del perfil. 2026-12-24: en Lanalhue se llama MOROSO y pedirle "Moroso" daba perfil_no_existe.
+const MIKROTIK_MORA_PROFILE_BY_NODE = { lanalhue: "MOROSO" };
+function mikrotikMoraProfile(node) { return MIKROTIK_MORA_PROFILE_BY_NODE[node] || MIKROTIK_MORA_PROFILE_NAME; }
 
 function serviceCutExcludedKeys(env) {
   const raw = String(env?.SERVICE_CUT_EXCLUDE || "").replace(/^﻿/, "").trim();
@@ -6916,7 +6919,7 @@ async function cutServiceItem(env, plan, item) {
     if (!user) return { status: "failed", detail: "el usuario ya no está en el router" };
     if (String(user.profile || "").toLowerCase() === MIKROTIK_MORA_PROFILE) return { status: "skipped", detail: "ya estaba cortado" };
     await env.DB.prepare(`INSERT INTO service_actions (service_key, customer_name, node, system, action, username, target_profile, requested_by)
-      VALUES (?, ?, ?, 'mikrotik', 'cut', ?, ?, 'corte automático')`).bind(item.key, item.name, item.node, item.username, MIKROTIK_MORA_PROFILE_NAME).run();
+      VALUES (?, ?, ?, 'mikrotik', 'cut', ?, ?, 'corte automático')`).bind(item.key, item.name, item.node, item.username, mikrotikMoraProfile(item.node)).run();
     return { status: "done", detail: "orden enviada al router", previousProfile: user.profile };
   }
   const onus = (await env.DB.prepare("SELECT external_id, admin_status FROM smartolt_onus WHERE name_key = ?").bind(item.device_key).all()).results || [];
@@ -7065,6 +7068,9 @@ async function handleServiceControlRoute(request, env, url, ctx) {
       const action = await env.DB.prepare("SELECT id, action, username, target_profile, customer_name FROM service_actions WHERE id = ? AND system = 'mikrotik' AND node = ? AND status = 'pending'").bind(id, node).first();
       if (!action) return json({ ok: true, ignored: true });
       await env.DB.prepare("UPDATE service_actions SET status = ?, detail = ?, done_at = datetime('now') WHERE id = ?").bind(ok ? "done" : "failed", detail || null, id).run();
+      // El plan de corte refleja lo que respondió el router, no solo que la orden se envió.
+      if (action.action === "cut") await env.DB.prepare("UPDATE service_cut_items SET status = ?, detail = COALESCE(detail, '') || ? WHERE node = ? AND lower(username) = lower(?) AND status IN ('done', 'failed')")
+        .bind(ok ? "done" : "failed", ok ? " | router: cortado" : ` | router: NO cortó (${detail || "sin detalle"})`, node, action.username).run().catch(() => null);
       if (ok) await env.DB.prepare("UPDATE mikrotik_users SET profile = ?, seen_at = datetime('now') WHERE node = ? AND username = ?").bind(action.target_profile, node, action.username).run().catch(() => null);
       else {
         const credentials = await getWhatsAppCredentials(env).catch(() => null);
