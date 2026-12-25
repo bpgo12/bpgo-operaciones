@@ -9,7 +9,7 @@ const { DatabaseSync } = require("node:sqlite");
 
 const worker = fs.readFileSync(path.join(__dirname, "..", "_worker.js"), "utf8");
 const block = worker.slice(worker.indexOf("// ===== Aviso y corte de diciembre reprogramados"), worker.indexOf("// GitHub Actions ejecuta los \"cron\""));
-const windowFn = worker.match(/function inServiceCutWindow\(now\) \{[\s\S]*?\n\}/)[0];
+const windowFn = worker.match(/function inServiceCutWindow\(now[^)]*\) \{[\s\S]*?\n\}/)[0];
 
 function fakeD1() {
   const db = new DatabaseSync(":memory:");

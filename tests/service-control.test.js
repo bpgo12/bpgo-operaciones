@@ -539,6 +539,47 @@ async function harness(extraEnv) {
       assert.equal(off.h.sqlite.prepare("SELECT COUNT(*) AS n FROM service_cut_plans").get().n, 0);
       assert.equal((await off.h.call("GET", "/api/servicios/corte", { bearer: off.h.session("admin") })).json.enabled, false);
       off.h.restore();
+
+      // h) Fecha acordada después del 23: el día 26 a las 08:30 se corta a quien siga sin pago, sin mensaje previo. Un teléfono
+      // compartido corta solo el servicio impago y no escribe en la planilla (para no pisar el PAGADO del otro).
+      const late = await scenario({});
+      // Instante en que en Chile son las hh:mm de ese día (sirve con y sin horario de verano).
+      const chileAt = (day, hour, minute) => {
+        const guess = Date.UTC(Number(chile.year), Number(chile.month) - 1, day, hour + 3, minute);
+        const shown = Number(new Intl.DateTimeFormat("en-US", { timeZone: "America/Santiago", hour: "2-digit", hourCycle: "h23" }).format(new RealDate(guess)));
+        return guess + (hour - shown) * 60 * MIN;
+      };
+      const tickAt = async (day, hour, minute) => { clock.t = chileAt(day, hour, minute); return late.h.call("GET", "/api/mikrotik/cola?nodo=peleco", { token: tokenPeleco }); };
+      late.h.rows.push(["10", "KARINA PRUEBA ONCE", "1.111.111-1", "A", "CAYUCUPIL", "911119999", "BASICO 30MB", "$18.000", "10/01/2025", "", "ACTIVO"]);
+      late.h.rows.push(["11", "MIRNA PRUEBA DOCE", "2.222.222-2", "A", "CAYUCUPIL", "922229999", "BASICO 30MB", "$18.000", "10/01/2025", "", "ACTIVO"]);
+      late.h.rows.push(["12", "PABLA PRUEBA TRECE", "3.333.333-3", "A", "CAYUCUPIL", "922229999", "BASICO 30MB", "$18.000", "10/01/2025", "PAGADO", "ACTIVO"]);
+      for (const [sn, name] of [["SN0000KARI", "KARINA PRUEBA ONCE"], ["SN0000MIRN", "MIRNA PRUEBA DOCE"], ["SN0000PABL", "PABLA PRUEBA TRECE"]]) {
+        late.h.smartOlt.onus.push({ unique_external_id: sn, name, administrative_status: "Enabled" });
+      }
+      late.h.sqlite.exec("CREATE TABLE IF NOT EXISTS billing_other_date_phones (phone TEXT PRIMARY KEY, pay_day INTEGER, note TEXT, created_at TEXT DEFAULT (datetime('now')))");
+      for (const [phone, day] of [["56911119999", 30], ["56922229999", 26]]) late.h.sqlite.prepare("INSERT INTO billing_other_date_phones (phone, pay_day) VALUES (?, ?)").run(phone, day);
+      const lateCuts = () => late.h.sqlite.prepare("SELECT COUNT(*) AS n FROM service_cut_plans WHERE month LIKE '%-d26'").get().n;
+      await tickAt(25, 9, 0);
+      await tickAt(26, 8, 0);
+      assert.equal(lateCuts(), 0, "antes de las 08:10 del 26 no hay plan");
+      await tickAt(26, 8, 11);
+      let lateView = (await late.h.call("GET", "/api/servicios/corte", { bearer: late.h.session("admin") })).json.plan;
+      assert.equal(lateView.status, "announced");
+      assert.equal(lateView.month.endsWith("-d26"), true);
+      assert.deepEqual(lateView.items.map((item) => item.name).sort(), ["KARINA PRUEBA ONCE", "MIRNA PRUEBA DOCE"]);
+      const before = (late.h.smartOlt.disabled || []).length;
+      await tickAt(26, 8, 25);
+      assert.equal((late.h.smartOlt.disabled || []).length, before, "antes de las 08:30 no corta");
+      await tickAt(26, 8, 32);
+      assert.deepEqual(late.h.smartOlt.disabled.slice(before).sort(), ["SN0000KARI", "SN0000MIRN"], "no toca el servicio pagado del mismo teléfono");
+      lateView = (await late.h.call("GET", "/api/servicios/corte", { bearer: late.h.session("admin") })).json.plan;
+      assert.equal(lateView.status, "done");
+      const lateDetail = Object.fromEntries(lateView.items.map((item) => [item.name, item.detail]));
+      assert.match(lateDetail["KARINA PRUEBA ONCE"], /planilla: SUSPENDIDO/);
+      assert.match(lateDetail["MIRNA PRUEBA DOCE"], /teléfono compartido/);
+      assert.equal(late.h.rows.find((row) => row[1] === "PABLA PRUEBA TRECE")[9], "PAGADO");
+      assert.equal(late.h.sheet.writes.some((write) => write.customerName === "MIRNA PRUEBA DOCE"), false);
+      late.h.restore();
     } finally {
       globalThis.Date = RealDate;
     }

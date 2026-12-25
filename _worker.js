@@ -6760,6 +6760,13 @@ const MIKROTIK_MORA_PROFILE_NAME = "Moroso";
 const MIKROTIK_MORA_PROFILE_BY_NODE = { lanalhue: "MOROSO" };
 function mikrotikMoraProfile(node) { return MIKROTIK_MORA_PROFILE_BY_NODE[node] || MIKROTIK_MORA_PROFILE_NAME; }
 
+// Regla (Carlos, 2026-12-25): quien acordó pagar después del 23 (tabla billing_other_date_phones) no se corta con el resto; si el día 26
+// sigue sin pago registrado se le corta a las 08:30, aunque haya dicho una fecha posterior. Se anuncia 20 minutos antes, con el mismo Detener.
+const LATE_CUT_DAY = 26;
+const LATE_CUT_AT_MINUTES = 8 * 60 + 30;
+function lateCutPlanKey(now) { return `${billingMonthKey(now)}-d${LATE_CUT_DAY}`; }
+function isLateCutPlan(planMonth) { return String(planMonth || "").endsWith(`-d${LATE_CUT_DAY}`); }
+
 function serviceCutExcludedKeys(env) {
   const raw = String(env?.SERVICE_CUT_EXCLUDE || "").replace(/^﻿/, "").trim();
   let names = [];
@@ -6779,12 +6786,12 @@ function sqliteUtcMs(text) {
   return Number.isFinite(ms) ? ms : Number.NaN;
 }
 
-// Solo se corta de día: entre las 10:00 y las 20:30 (hora de Chile).
-function inServiceCutWindow(now) {
+// Solo se corta de día: entre las 10:00 y las 20:30 (hora de Chile). El corte de fecha acordada abre a las 08:30.
+function inServiceCutWindow(now, opensAt = null) {
   const minutes = chileClock(now).minutes;
   // 2026-12-24: Carlos pidió cortar a las 09:30 (normalmente desde las 10:00).
   const opens = now.getTime() >= DECEMBER_NOTICE.from && now.getTime() < DECEMBER_NOTICE.until ? 9 * 60 + 30 : 10 * 60;
-  return minutes >= opens && minutes < 20 * 60 + 30;
+  return minutes >= (opensAt ?? opens) && minutes < 20 * 60 + 30;
 }
 
 async function disableSmartOltOnu(env, externalId) {
@@ -6794,7 +6801,8 @@ async function disableSmartOltOnu(env, externalId) {
 }
 
 // A quién se cortaría hoy: los avisados el día 23 (con mensaje aceptado por WhatsApp) que SIGUEN sin pagar según la planilla leída ahora.
-async function computeServiceCutCandidates(env, now = new Date()) {
+// Con late, la lista sale de los acuerdos de fecha y no del mensaje del día 23 (esos clientes no lo reciben).
+async function computeServiceCutCandidates(env, now = new Date(), { late = false } = {}) {
   await ensureServiceControlTables(env);
   await ensureBillingAutomationTables(env);
   const month = billingMonthKey(now);
@@ -6804,13 +6812,16 @@ async function computeServiceCutCandidates(env, now = new Date()) {
   await applyServiceNameAliases(env, sheet.list).catch(() => []);
   const excluded = serviceCutExcludedKeys(env);
   // Clientes con fecha de pago acordada posterior al día 23 (tabla billing_other_date_phones): cortarlos el 23 sería cortar a alguien al día con su fecha.
-  const lateDatePhones = new Set(((await env.DB.prepare("SELECT phone, pay_day FROM billing_other_date_phones WHERE pay_day >= 23").all().catch(() => null))?.results || [])
-    .map((row) => normalizeComparablePhone(row.phone)));
+  const lateDateRows = (await env.DB.prepare("SELECT phone, pay_day FROM billing_other_date_phones WHERE pay_day >= 23").all().catch(() => null))?.results || [];
+  const lateDatePhones = new Set(lateDateRows.map((row) => normalizeComparablePhone(row.phone)));
   const unreviewedMedia = new Set(month === DECEMBER_NOTICE.month
     ? ((await env.DB.prepare("SELECT DISTINCT phone FROM whatsapp_inbox_messages WHERE direction = 'inbound' AND message_type IN ('image','document') AND created_at >= ?").bind(BOT_OUTAGE_SINCE).all().catch(() => null))?.results || [])
       .map((row) => normalizeComparablePhone(row.phone))
     : []);
-  const queue = (await env.DB.prepare(`SELECT q.phone, q.customer_name FROM billing_suspension_queue q
+  // Un teléfono puede tener más de un servicio (uno pagado y otro no): con late se evalúa cada uno por separado.
+  const queue = late ? lateDateRows.flatMap((row) => sheet.list.filter((item) => item.phone === normalizeComparablePhone(row.phone))
+    .map((entry) => ({ phone: row.phone, customer_name: entry.name, entry })))
+    : (await env.DB.prepare(`SELECT q.phone, q.customer_name FROM billing_suspension_queue q
     WHERE q.billing_month = ? AND q.status IN ('pending', 'suspended') AND EXISTS (
       SELECT 1 FROM billing_automation_sends s WHERE s.billing_month = q.billing_month AND s.stage = 'day23' AND s.phone = q.phone AND s.is_test = 0
         AND s.status IN ('accepted', 'sent', 'delivered', 'read'))`).bind(month).all()).results || [];
@@ -6821,7 +6832,7 @@ async function computeServiceCutCandidates(env, now = new Date()) {
   const skip = (name, reason, key) => skipped.push({ name, reason, key });
   for (const row of queue) {
     const phone = normalizeComparablePhone(row.phone);
-    const entries = sheet.list.filter((item) => item.phone === phone);
+    const entries = row.entry ? [row.entry] : sheet.list.filter((item) => item.phone === phone);
     const name = row.customer_name || "(sin nombre)";
     if (entries.length !== 1) { skip(name, entries.length ? "más de un servicio con ese teléfono" : "no figura en la planilla"); continue; }
     const entry = entries[0];
@@ -6830,7 +6841,7 @@ async function computeServiceCutCandidates(env, now = new Date()) {
     if (entry.monthStatus && !/SUSPEND/.test(entry.monthStatus)) { skip(entry.name, `el mes figura ${entry.monthStatus}`, entry.key); continue; }
     if (excluded.has(entry.key) || excluded.has(entry.deviceKey)) { skip(entry.name, "en la lista de excluidos", entry.key); continue; }
     if (unreviewedMedia.has(phone)) { skip(entry.name, "mandó una imagen o documento con el bot caído: revisar si es su comprobante", entry.key); continue; }
-    if (lateDatePhones.has(phone)) { skip(entry.name, "su fecha de pago acordada es el 23 o después", entry.key); continue; }
+    if (!late && lateDatePhones.has(phone)) { skip(entry.name, "su fecha de pago acordada es el 23 o después", entry.key); continue; }
     const review = await env.DB.prepare("SELECT 1 AS found FROM receipt_payment_log WHERE phone LIKE ? AND decision = 'review' AND registered = 0 AND created_at > datetime('now', '-3 days') LIMIT 1")
       .bind(`%${entry.phone}`).first().catch(() => null);
     if (review) { skip(entry.name, "tiene un comprobante en revisión", entry.key); continue; }
@@ -6896,10 +6907,41 @@ async function createServiceCutPlanIfDue(env, month, now) {
   return { created: true, status, total };
 }
 
+// Corte de fecha acordada (día 26 a las 08:30). El día 27 queda como respaldo por si el 26 no hubo latido.
+async function createLateCutPlanIfDue(env, now) {
+  const day = chileDateParts(now).day;
+  const minutes = chileClock(now).minutes;
+  if (day < LATE_CUT_DAY || day > LATE_CUT_DAY + 1 || minutes >= 20 * 60) return null;
+  if (day === LATE_CUT_DAY && minutes < LATE_CUT_AT_MINUTES - SERVICE_CUT_LEAD_MS / 60000) return null;
+  await ensureBillingAutomationTables(env);
+  if (smartOltBase(env)) await refreshSmartOltOnus(env).catch(() => null);
+  const computed = await computeServiceCutCandidates(env, now, { late: true }).catch(() => null);
+  if (!computed?.ok) return null;
+  const month = lateCutPlanKey(now);
+  const total = computed.cut.length;
+  const status = total === 0 ? "done" : total > serviceCutMax(env) ? "blocked" : "announced";
+  const cutAt = now.getTime() + Math.max(SERVICE_CUT_LEAD_MS, (LATE_CUT_AT_MINUTES - minutes) * 60000);
+  const created = await env.DB.prepare("INSERT OR IGNORE INTO service_cut_plans (month, status, cut_at, summary) VALUES (?, ?, ?, ?)")
+    .bind(month, status, cutAt, JSON.stringify({ skipped: computed.skipped.map((item) => ({ name: item.name, reason: item.reason })) })).run();
+  if (!created?.meta?.changes) return null;
+  const plan = await env.DB.prepare("SELECT id FROM service_cut_plans WHERE month = ?").bind(month).first();
+  for (const item of computed.cut) {
+    await env.DB.prepare("INSERT OR IGNORE INTO service_cut_items (plan_id, key, name, phone, sector, system, node, username, device_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+      .bind(plan.id, item.key, item.name, item.phone, item.sector, item.system, item.node, item.username, item.deviceKey).run();
+  }
+  const names = (list) => list.map((item) => item.name).join(", ").slice(0, 600);
+  const saved = computed.skipped.filter((item) => item.reason !== "ya pagó");
+  const savedText = saved.length ? ` No se cortan: ${saved.map((item) => `${item.name} (${item.reason})`).join("; ").slice(0, 300)}.` : "";
+  if (status === "done") await notifyServiceCut(env, "Corte del día 26", `No hay clientes con fecha acordada por cortar.${savedText}`, `${month}:empty`);
+  else if (status === "blocked") await notifyServiceCut(env, "Corte detenido", `Por seguridad NO se cortará: la lista del día 26 tiene ${total} clientes y el máximo es ${serviceCutMax(env)}.`, `${month}:blocked`);
+  else await notifyServiceCut(env, "Corte del día 26", `A las ${chileTimeLabel(cutAt)} se cortará a ${total} clientes que acordaron pagar después y no tienen el pago registrado: ${names(computed.cut)}.${savedText} Si ya pagó alguno, regístralo o pulsa Detener en Operaciones.`, `${month}:announce`);
+  return { created: true, status, total };
+}
+
 // Hora cumplida: se vuelve a leer la planilla (quien pagó entremedio se salva) y se pasa a "en curso".
 async function startServiceCutPlan(env, plan, now) {
   if (smartOltBase(env)) await refreshSmartOltOnus(env).catch(() => null); // la lista de ONU no puede estar vieja al cortar
-  const computed = await computeServiceCutCandidates(env, now).catch(() => null);
+  const computed = await computeServiceCutCandidates(env, now, { late: isLateCutPlan(plan.month) }).catch(() => null);
   if (!computed?.ok) return;
   const keep = new Set(computed.cut.map((item) => item.key));
   const reasons = new Map(computed.skipped.map((item) => [item.key, item.reason]));
@@ -6945,7 +6987,15 @@ async function markServiceCutSuspendedInSheet(env, items, now = new Date()) {
   const target = sheetsScriptUrl(env);
   if (!target) { for (const item of items) errors.set(item.key, "no hay acceso a la planilla"); return errors; }
   const month = BILLING_MONTHS_ES[chileDateParts(now).month - 1];
+  // Si el teléfono lo comparten varios servicios no se escribe: la planilla podría marcar (y pisar el PAGADO) del otro.
+  const before = await fetchFreshBillingSource(env).catch(() => null);
+  const current = before ? serviceSheetRows(before.rows, now) : null;
+  if (!current?.ok) { for (const item of items) errors.set(item.key, "no pude leer la planilla antes de escribir"); return errors; }
   for (const item of items) {
+    if (current.list.filter((entry) => entry.phone === normalizeComparablePhone(item.phone)).length > 1) {
+      errors.set(item.key, "teléfono compartido con otro servicio: márcalo a mano");
+      continue;
+    }
     let written = null;
     for (let attempt = 0; attempt < 2 && !written?.ok; attempt += 1) {
       written = await sheetsScriptJson(target, { method: "POST", headers: { "content-type": "application/json" },
@@ -6990,7 +7040,7 @@ async function processServiceCutBatch(env, plan) {
   const counts = (await env.DB.prepare("SELECT status, COUNT(*) AS n FROM service_cut_items WHERE plan_id = ? GROUP BY status").bind(plan.id).all()).results || [];
   const count = (status) => Number(counts.find((row) => row.status === status)?.n || 0);
   const unmarked = Number((await env.DB.prepare("SELECT COUNT(*) AS n FROM service_cut_items WHERE plan_id = ? AND detail LIKE '%planilla: ERROR%'").bind(plan.id).first())?.n || 0);
-  await notifyServiceCut(env, "Corte terminado", `Corte del día 23 terminado: ${count("done")} cortados, ${count("skipped")} salvados (pagaron o ya estaban cortados) y ${count("failed")} con error.${unmarked ? ` ATENCIÓN: ${unmarked} no quedaron marcados SUSPENDIDO en la planilla; márcalos a mano (la lista dice cuáles).` : " Todos quedaron marcados SUSPENDIDO en la planilla."} Detalle en Operaciones.`, `${plan.month}:done`);
+  await notifyServiceCut(env, "Corte terminado", `Corte del día ${isLateCutPlan(plan.month) ? LATE_CUT_DAY : 23} terminado: ${count("done")} cortados, ${count("skipped")} salvados (pagaron o ya estaban cortados) y ${count("failed")} con error.${unmarked ? ` ATENCIÓN: ${unmarked} no quedaron marcados SUSPENDIDO en la planilla; márcalos a mano (la lista dice cuáles).` : " Todos quedaron marcados SUSPENDIDO en la planilla."} Detalle en Operaciones.`, `${plan.month}:done`);
 }
 
 // Pone SUSPENDIDO a los cortados que quedaron sin marcar: la tarea en segundo plano puede cortarse entre el corte y la escritura de la planilla
@@ -7021,14 +7071,20 @@ async function repairServiceCutSheetMarks(env, plan, now = new Date()) {
 async function advanceServiceCut(env, now = new Date()) {
   if (serviceControlMode(env) !== "cut") return null;
   await ensureServiceControlTables(env);
-  const month = billingMonthKey(now);
+  const main = await advanceServiceCutPlan(env, billingMonthKey(now), now);
+  const late = await advanceServiceCutPlan(env, lateCutPlanKey(now), now);
+  return main || late;
+}
+
+async function advanceServiceCutPlan(env, month, now) {
+  const late = isLateCutPlan(month);
   const plan = await env.DB.prepare("SELECT id, month, status, cut_at FROM service_cut_plans WHERE month = ?").bind(month).first();
-  if (!plan) return createServiceCutPlanIfDue(env, month, now);
+  if (!plan) return late ? createLateCutPlanIfDue(env, now) : createServiceCutPlanIfDue(env, month, now);
   if (plan.status === "announced" && now.getTime() > Number(plan.cut_at) + 36 * 60 * 60 * 1000) {
     await env.DB.prepare("UPDATE service_cut_plans SET status = 'expired' WHERE id = ? AND status = 'announced'").bind(plan.id).run();
     return null;
   }
-  if (plan.status === "announced" && now.getTime() >= Number(plan.cut_at) && inServiceCutWindow(now)) {
+  if (plan.status === "announced" && now.getTime() >= Number(plan.cut_at) && inServiceCutWindow(now, late ? LATE_CUT_AT_MINUTES : null)) {
     await startServiceCutPlan(env, plan, now);
     const started = await env.DB.prepare("SELECT status FROM service_cut_plans WHERE id = ?").bind(plan.id).first();
     if (started?.status === "running") await processServiceCutBatch(env, plan);
@@ -7047,6 +7103,12 @@ async function maybeAdvanceServiceCut(env) {
   await env.DB.prepare("INSERT INTO service_control_state (key, value, updated_at) VALUES ('cut_tick', ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
     .bind(String(Date.now())).run();
   return advanceServiceCut(env).catch(() => null);
+}
+
+async function currentServiceCutKey(env) {
+  const late = lateCutPlanKey(new Date());
+  const found = await env.DB.prepare("SELECT 1 AS found FROM service_cut_plans WHERE month = ?").bind(late).first();
+  return found ? late : billingMonthKey();
 }
 
 async function serviceCutPlanView(env, month) {
@@ -7152,7 +7214,7 @@ async function handleServiceControlRoute(request, env, url, ctx) {
       const preview = await computeServiceCutCandidates(env).catch((error) => ({ ok: false, error: String(error?.message || error).slice(0, 160) }));
       return json({ ok: preview.ok, error: preview.error, cortaria: (preview.cut || []).map((item) => ({ name: item.name, sector: item.sector, system: item.system })), salvaria: preview.skipped || [] });
     }
-    return json({ ok: true, enabled: true, plan: await serviceCutPlanView(env, billingMonthKey()) });
+    return json({ ok: true, enabled: true, plan: await serviceCutPlanView(env, await currentServiceCutKey(env)) });
   }
   // Prueba inofensiva (superadministrador): pregunta al Apps Script si acepta el estado SUSPENDIDO usando un teléfono que no existe. No toca ningún cliente.
   if (path === "/api/servicios/probar-planilla" && request.method === "GET") {
@@ -7181,7 +7243,7 @@ async function handleServiceControlRoute(request, env, url, ctx) {
   }
   if (path === "/api/servicios/corte/detener" && request.method === "POST") {
     if (serviceControlMode(env) !== "cut") return json({ ok: false, error: "El corte masivo está apagado." }, 409);
-    const month = billingMonthKey();
+    const month = await currentServiceCutKey(env);
     const plan = await env.DB.prepare("SELECT id FROM service_cut_plans WHERE month = ?").bind(month).first();
     const stopped = plan ? await env.DB.prepare("UPDATE service_cut_plans SET status = 'stopped', stopped_by = ?, stopped_at = datetime('now') WHERE id = ? AND status IN ('announced', 'running')").bind(session.username || session.role || "panel", plan.id).run() : null;
     if (!stopped?.meta?.changes) return json({ ok: false, error: "No hay un corte pendiente que detener." }, 409);
@@ -7190,7 +7252,7 @@ async function handleServiceControlRoute(request, env, url, ctx) {
   }
   if (path === "/api/servicios/corte/reanudar" && request.method === "POST") {
     if (serviceControlMode(env) !== "cut") return json({ ok: false, error: "El corte masivo está apagado." }, 409);
-    const month = billingMonthKey();
+    const month = await currentServiceCutKey(env);
     const plan = await env.DB.prepare("SELECT id, cut_at FROM service_cut_plans WHERE month = ?").bind(month).first();
     const resumed = plan ? await env.DB.prepare("UPDATE service_cut_plans SET status = 'announced', cut_at = ?, stopped_by = NULL, stopped_at = NULL WHERE id = ? AND status = 'stopped'")
       .bind(Math.max(Number(plan.cut_at), Date.now() + SERVICE_CUT_LEAD_MS), plan.id).run() : null;
