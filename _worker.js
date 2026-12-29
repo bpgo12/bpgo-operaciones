@@ -6992,6 +6992,9 @@ async function markServiceCutSuspendedInSheet(env, items, now = new Date()) {
   const current = before ? serviceSheetRows(before.rows, now) : null;
   if (!current?.ok) { for (const item of items) errors.set(item.key, "no pude leer la planilla antes de escribir"); return errors; }
   for (const item of items) {
+    // Si ya figura SUSPENDIDO (marcado a mano) no hay nada que escribir ni que avisar.
+    const own = current.list.filter((entry) => entry.key === item.key && entry.phone === normalizeComparablePhone(item.phone));
+    if (own.length && own.every((entry) => /SUSPEND/.test(entry.monthStatus))) continue;
     if (current.list.filter((entry) => entry.phone === normalizeComparablePhone(item.phone)).length > 1) {
       errors.set(item.key, "teléfono compartido con otro servicio: márcalo a mano");
       continue;
