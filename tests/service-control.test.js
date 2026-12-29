@@ -579,6 +579,17 @@ async function harness(extraEnv) {
       assert.match(lateDetail["MIRNA PRUEBA DOCE"], /teléfono compartido/);
       assert.equal(late.h.rows.find((row) => row[1] === "PABLA PRUEBA TRECE")[9], "PAGADO");
       assert.equal(late.h.sheet.writes.some((write) => write.customerName === "MIRNA PRUEBA DOCE"), false);
+      // i) Corte pedido a mano: un plan manual en curso se ejecuta en el siguiente latido de día, y marca SUSPENDIDO.
+      late.h.rows.push(["13", "OLGA PRUEBA CATORCE", "4.444.444-4", "A", "CAYUCUPIL", "933339999", "BASICO 30MB", "$18.000", "10/01/2025", "", "ACTIVO"]);
+      late.h.smartOlt.onus.push({ unique_external_id: "SN0000OLGA", name: "OLGA PRUEBA CATORCE", administrative_status: "Enabled" });
+      late.h.sqlite.prepare("INSERT INTO smartolt_onus (external_id, name, name_key, admin_status) VALUES ('SN0000OLGA', 'OLGA PRUEBA CATORCE', 'olgapruebacatorce', 'enabled')").run();
+      late.h.sqlite.prepare("INSERT INTO service_cut_plans (month, status, cut_at) VALUES (?, 'running', 0)").run(`${chile.year}-${chile.month}-manual1`);
+      late.h.sqlite.prepare("INSERT INTO service_cut_items (plan_id, key, name, phone, sector, system, device_key) SELECT id, 'olgapruebacatorce', 'OLGA PRUEBA CATORCE', '56933339999', 'CAYUCUPIL', 'smartolt', 'olgapruebacatorce' FROM service_cut_plans WHERE month LIKE '%-manual1'").run();
+      await tickAt(27, 23, 0);
+      assert.equal(late.h.smartOlt.disabled.includes("SN0000OLGA"), false, "de noche no corta");
+      await tickAt(28, 12, 0);
+      assert.equal(late.h.smartOlt.disabled.includes("SN0000OLGA"), true);
+      assert.equal(late.h.rows.find((row) => row[1] === "OLGA PRUEBA CATORCE")[9], "SUSPENDIDO");
       late.h.restore();
     } finally {
       globalThis.Date = RealDate;

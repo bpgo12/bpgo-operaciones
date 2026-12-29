@@ -7040,7 +7040,7 @@ async function processServiceCutBatch(env, plan) {
   const counts = (await env.DB.prepare("SELECT status, COUNT(*) AS n FROM service_cut_items WHERE plan_id = ? GROUP BY status").bind(plan.id).all()).results || [];
   const count = (status) => Number(counts.find((row) => row.status === status)?.n || 0);
   const unmarked = Number((await env.DB.prepare("SELECT COUNT(*) AS n FROM service_cut_items WHERE plan_id = ? AND detail LIKE '%planilla: ERROR%'").bind(plan.id).first())?.n || 0);
-  await notifyServiceCut(env, "Corte terminado", `Corte del día ${isLateCutPlan(plan.month) ? LATE_CUT_DAY : 23} terminado: ${count("done")} cortados, ${count("skipped")} salvados (pagaron o ya estaban cortados) y ${count("failed")} con error.${unmarked ? ` ATENCIÓN: ${unmarked} no quedaron marcados SUSPENDIDO en la planilla; márcalos a mano (la lista dice cuáles).` : " Todos quedaron marcados SUSPENDIDO en la planilla."} Detalle en Operaciones.`, `${plan.month}:done`);
+  await notifyServiceCut(env, "Corte terminado", `${/-manual/.test(plan.month) ? "Corte que pediste" : `Corte del día ${isLateCutPlan(plan.month) ? LATE_CUT_DAY : 23}`} terminado: ${count("done")} cortados, ${count("skipped")} salvados (pagaron o ya estaban cortados) y ${count("failed")} con error.${unmarked ? ` ATENCIÓN: ${unmarked} no quedaron marcados SUSPENDIDO en la planilla; márcalos a mano (la lista dice cuáles).` : " Todos quedaron marcados SUSPENDIDO en la planilla."} Detalle en Operaciones.`, `${plan.month}:done`);
 }
 
 // Pone SUSPENDIDO a los cortados que quedaron sin marcar: la tarea en segundo plano puede cortarse entre el corte y la escritura de la planilla
@@ -7073,7 +7073,17 @@ async function advanceServiceCut(env, now = new Date()) {
   await ensureServiceControlTables(env);
   const main = await advanceServiceCutPlan(env, billingMonthKey(now), now);
   const late = await advanceServiceCutPlan(env, lateCutPlanKey(now), now);
-  return main || late;
+  const manual = await advanceManualServiceCut(env, now);
+  return main || late || manual;
+}
+
+// Corte pedido a mano (2026-12-29): un plan "AAAA-MM-manual…" creado ya en curso, con sus clientes anotados. Se ejecuta solo de día.
+async function advanceManualServiceCut(env, now) {
+  const plan = await env.DB.prepare("SELECT id, month, status FROM service_cut_plans WHERE month LIKE ? AND status = 'running' ORDER BY id LIMIT 1")
+    .bind(`${billingMonthKey(now)}-manual%`).first();
+  if (!plan || !inServiceCutWindow(now)) return null;
+  await processServiceCutBatch(env, plan);
+  return { manual: true };
 }
 
 async function advanceServiceCutPlan(env, month, now) {
