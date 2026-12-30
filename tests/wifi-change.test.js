@@ -50,7 +50,7 @@ const onus = [["SN1", "ANA PRUEBA"], ["SN2", "BETO PRUEBA"], ["SN3", "CARLA PRUE
       const route = u.split("/api")[1];
       if (route === "/onu/get_all_onus_details") return reply({ status: true, onus: onus.map(([id, name]) => ({ unique_external_id: id, name, administrative_status: "Enabled" })) });
       const id = route.split("/").pop();
-      if (route.startsWith("/onu/get_wifi_settings/")) return reply({ status: true, wifi_settings: ["2.4", "5"].map((band) => ({ port: `wifi_${band}`, band: `${band}GHz`, primary: true, status: "enabled", ssid: radios[id][band].ssid })) });
+      if (route.startsWith("/onu/get_wifi_settings/")) return reply({ status: true, wifi_settings: ["2.4", "5"].map((band) => ({ port: band === "5" ? "wifi_0/5" : "wifi_0/1", band: `${band}GHz`, primary: band === "2.4", status: "enabled", ssid: radios[id][band].ssid })) });
       if (route.startsWith("/onu/set_wifi_settings/")) {
         const form = Object.fromEntries(new URLSearchParams(String(options.body)));
         writes.push({ id, ...form });

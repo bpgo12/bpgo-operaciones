@@ -7063,10 +7063,12 @@ async function readWifiSettings(env, externalId) {
   const result = await smartOltCall(env, `/onu/get_wifi_settings/${encodeURIComponent(externalId)}`);
   if (!result.ok) return { ok: false, error: result.payload?.error_code || result.error };
   const list = Array.isArray(result.payload?.wifi_settings) ? result.payload.wifi_settings : [];
-  const primary = (band) => list.find((item) => String(item.band || "").startsWith(band) && item.primary && String(item.status || "").toLowerCase() !== "disabled");
-  const two = primary("2");
+  const enabled = (band) => list.filter((item) => String(item.band || "").startsWith(band) && String(item.status || "").toLowerCase() !== "disabled");
+  const two = enabled("2").find((item) => item.primary);
   if (!two) return { ok: false, error: "sin_red_2.4" };
-  const five = primary("5");
+  // En el equipo real la red de 5 GHz viene con "primary": false; la principal de la banda es la marcada o la de puerto más bajo.
+  const number = (item) => Number(String(item.port || "").match(/(\d+)$/)?.[1] || 99);
+  const five = enabled("5").sort((a, b) => Number(Boolean(b.primary)) - Number(Boolean(a.primary)) || number(a) - number(b))[0];
   return { ok: true, ssid24: String(two.ssid || two.reported_ssid || ""), has5: Boolean(five), ssid5: five ? String(five.ssid || five.reported_ssid || "") : "" };
 }
 
