@@ -4494,6 +4494,7 @@ async function runBotForInboundMessages(env, changes) {
           await applyFactibilidadDecision(env, credentials, phone, lead, isYes);
           continue;
         }
+        if (isStaffPhone && staffButtonPayload === null && await handleWifiFlow(env, credentials, phone, message, true)) continue;
         if (isStaffPhone && staffButtonPayload === null) {
           // Texto libre de un número de staff: puede ser la aclaración de zona que pedimos cuando
           // el sector no se reconoció automáticamente (ver 'awaiting_group_clarification' arriba).
@@ -4569,6 +4570,7 @@ async function runBotForInboundMessages(env, changes) {
           await sendBotReply(env, credentials, phone, recoveredHandoffReply, message.type === "audio");
           continue;
         }
+        if (!isStaffPhone && await handleWifiFlow(env, credentials, phone, message, false)) continue;
         if (!isStaffPhone && await handleReceiptMonthNote(env, credentials, phone, message)) continue;
         const webpayNotice = !isStaffPhone && message.type === "text" ? parseWebpayPaymentNotice(inboundMessageText(message)) : null;
         if (webpayNotice) {
@@ -6598,11 +6600,11 @@ function smartOltBase(env) {
   return sub && String(env?.SMARTOLT_API_TOKEN || "").trim() ? `https://${sub}.smartolt.com/api` : null;
 }
 
-async function smartOltCall(env, path, method = "GET") {
+async function smartOltCall(env, path, method = "GET", form = null) {
   const base = smartOltBase(env);
   if (!base) return { ok: false, error: "SmartOLT no está configurado." };
   try {
-    const response = await fetch(`${base}${path}`, { method, headers: { "X-Token": String(env.SMARTOLT_API_TOKEN).trim() }, signal: AbortSignal.timeout(25000) });
+    const response = await fetch(`${base}${path}`, { method, headers: { "X-Token": String(env.SMARTOLT_API_TOKEN).trim() }, ...(form ? { body: new URLSearchParams(form) } : {}), signal: AbortSignal.timeout(25000) });
     const payload = await response.json().catch(() => null);
     const status = payload?.status;
     return { ok: response.ok && (status === undefined || status === true || status === "true" || status === 1), payload, httpStatus: response.status,
@@ -6992,9 +6994,278 @@ async function runSmartOltProbe(env) {
   const path = await fiberState(env, "smartolt_probe");
   if (!path) return;
   await env.DB.prepare("DELETE FROM service_control_state WHERE key = 'smartolt_probe'").run();
-  const allowed = /^\/(onu\/get_onu_(status|signal)\/[\w.-]+|onu\/get_onus_statuses\?[\w=&]+|system\/get_outage_pons)$/.test(path);
+  const allowed = /^\/(onu\/get_onu_(status|signal)\/[\w.-]+|onu\/get_onus_statuses\?[\w=&]+|system\/get_outage_pons|onu\/get_wifi_settings\/[\w.-]+(\?live=1)?)$/.test(path);
   const result = allowed ? await smartOltCall(env, path) : { error: "consulta no permitida" };
   await setFiberState(env, "smartolt_probe_result", JSON.stringify({ path, ok: result.ok, error: result.error, payload: result.payload }).slice(0, 20000));
+}
+
+// ================= Cambio de nombre y clave del WiFi por WhatsApp =================
+// Pedido de Carlos (2026-12-30): el cliente de fibra lo pide, el bot pregunta nombre y clave, confirma y lo cambia en SmartOLT.
+// Reglas aprobadas: solo desde el teléfono de la planilla; nodos MikroTik y cortados por no pago no; con dos servicios se pregunta cuál;
+// si algo falla pasa a una persona; 5 GHz con la misma clave y "-5G" en el nombre. Interruptor en service_control_state 'wifi_change':
+// 'on' = clientes; 'test' = solo teléfonos del equipo y siempre sobre la ONU de 'wifi_test_onu'; cualquier otra cosa = apagado.
+const WIFI_FLOW_TTL_MS = 30 * 60 * 1000;
+const WIFI_CHANGES_PER_DAY = 3;
+const WIFI_CANCEL = "Si quieres salir, escribe \"cancelar\".";
+
+function wifiPlain(value) {
+  return String(value || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/\s+/g, " ").trim();
+}
+
+function wifiChangeRequest(value) {
+  const text = wifiPlain(value);
+  if (!text || text.length > 140) return false;
+  if (/\b(?:banco|tarjeta|cuenta|cajavecina|rut|portal|webpay|transferencia|clave unica|sii|app|aplicacion|titular|boleta|factura)\b/.test(text)) return false;
+  return wifiPasswordChangeRequest(value)
+    || /\b(?:cambienme|cambieme|cambiame|cambiarme)\b.{0,25}\b(?:clave|contrasena)\b/.test(text)
+    || /\b(?:cambiar|cambio|cambienme|cambiarle|modificar|poner|ponerle)\b.{0,25}\bnombre\b.{0,25}\b(?:wifi|wi-fi|red|internet|router|modem)\b/.test(text);
+}
+
+// El nombre que se pide: sin tildes ni símbolos raros (SmartOLT los rechaza) y corto, dejando sitio para "-5G".
+function wifiNameFrom(value) {
+  let text = String(value || "").trim().replace(/^["'“”«]+|["'“”».!,]+$/g, "").trim();
+  text = text.replace(/^(?:(?:quiero|que|el|la)\s+)*(?:(?:se\s+llame|nombre(?:\s+de\s+(?:la\s+)?red)?(?:\s+(?:sea|es|puede\s+ser))?|p[oó]ngale|ponle|sea|ser[ií]a)(?:\s*:\s*|\s+))/i, "").trim();
+  text = text.normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/\s+/g, " ");
+  if (text.split(" ").length > 5) return null;
+  return /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,28}$/.test(text) ? text : null;
+}
+
+function wifiKeepsName(value) {
+  const text = wifiPlain(value).replace(/[.!]+$/g, "");
+  return /^(?:no|mismo|el mismo|igual|dejalo igual|el actual)$/.test(text)
+    || /\b(?:el mismo nombre|mismo nombre|solo (?:la )?(?:clave|contrasena)|no quiero cambiar(?:lo| el nombre))\b/.test(text);
+}
+
+function wifiPasswordFrom(value) {
+  const text = String(value || "").trim()
+    .replace(/^(?:(?:que\s+)?(?:la\s+)?(?:nueva\s+)?(?:clave|contrase[ñn]a)(?:\s+nueva)?(?:\s+(?:sea|es|ser[ií]a))?|que\s+sea|ponle|p[oó]ngale)(?:\s*:\s*|\s+)/i, "").trim();
+  return /^[\x21-\x7E]{8,32}$/.test(text) ? text : null;
+}
+
+// "Nombre: X Contraseña: Y" en un solo mensaje.
+function wifiBothFrom(value) {
+  const match = String(value || "").trim().match(/nombre\b(?:\s+(?:de\s+la\s+red|puede\s+ser|sea|es))?\s*:?\s*([\s\S]+?)[\s,;.]+(?:y\s+)?(?:la\s+)?(?:clave|contrase[ñn]a)\b(?:\s+(?:sea|es))?\s*:?\s*(\S+)\s*$/i);
+  if (!match) return null;
+  const name = wifiNameFrom(match[1]);
+  const password = wifiPasswordFrom(match[2].replace(/[.,;]+$/, ""));
+  return name && password ? { name, password } : null;
+}
+
+async function wifiTables(env) {
+  if (SCHEMA_READY.has("wifiTables")) return;
+  await fiberTables(env);
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS wifi_change_sessions (phone TEXT PRIMARY KEY, step TEXT NOT NULL, data TEXT NOT NULL, started_at TEXT NOT NULL, updated_at INTEGER NOT NULL)").run();
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS wifi_change_log (id INTEGER PRIMARY KEY AUTOINCREMENT, phone TEXT, external_id TEXT, ssid TEXT, result TEXT, ms INTEGER, created_at INTEGER NOT NULL)").run();
+  SCHEMA_READY.add("wifiTables");
+}
+
+async function readWifiSettings(env, externalId) {
+  const result = await smartOltCall(env, `/onu/get_wifi_settings/${encodeURIComponent(externalId)}`);
+  if (!result.ok) return { ok: false, error: result.payload?.error_code || result.error };
+  const list = Array.isArray(result.payload?.wifi_settings) ? result.payload.wifi_settings : [];
+  const primary = (band) => list.find((item) => String(item.band || "").startsWith(band) && item.primary && String(item.status || "").toLowerCase() !== "disabled");
+  const two = primary("2");
+  if (!two) return { ok: false, error: "sin_red_2.4" };
+  const five = primary("5");
+  return { ok: true, ssid24: String(two.ssid || two.reported_ssid || ""), has5: Boolean(five), ssid5: five ? String(five.ssid || five.reported_ssid || "") : "" };
+}
+
+// name = null conserva los nombres actuales y solo cambia la clave.
+async function applyWifiSettings(env, externalId, name, password) {
+  const before = await readWifiSettings(env, externalId);
+  if (!before.ok) return { ok: false, error: before.error };
+  const set = async (band, ssid) => {
+    const send = () => smartOltCall(env, `/onu/set_wifi_settings/${encodeURIComponent(externalId)}`, "POST", { band, ...(ssid ? { ssid } : {}), password });
+    let result = await send();
+    // Justo después de cambiar una banda el equipo puede seguir ocupado con la anterior.
+    if (!result.ok && result.payload?.error_code === "onu_busy") {
+      await new Promise((resolve) => setTimeout(resolve, Number(env.WIFI_BUSY_WAIT_MS ?? 5000)));
+      result = await send();
+    }
+    return result.ok ? null : String(result.payload?.error_code || result.error || "error");
+  };
+  const first = await set("2.4", name);
+  if (first) return { ok: false, error: first };
+  const done = (ssid24, ssid5) => ({ ok: true, names: [ssid24, ssid5].filter((item, index, list) => item && list.indexOf(item) === index) });
+  if (!before.has5) return done(name || before.ssid24, "");
+  if (name) {
+    // Si el equipo tiene "misma red para 2.4 y 5", el primer cambio ya dejó las dos iguales: no se toca de nuevo.
+    const after = await readWifiSettings(env, externalId);
+    if (after.ok && after.ssid5 === name && before.ssid5 !== name) return done(name, name);
+  }
+  const second = await set("5", name ? `${name}-5G` : null);
+  if (second && second !== "wifi_band_not_found") return { ok: false, error: `5GHz ${second}`, partial: true };
+  return done(name || before.ssid24, second ? "" : name ? `${name}-5G` : before.ssid5);
+}
+
+// La clave no queda escrita en la bandeja de operaciones ni en el historial que lee el modelo.
+async function maskWifiPassword(env, phone, since, password) {
+  if (!password) return;
+  await env.DB.prepare("UPDATE whatsapp_inbox_messages SET message_text = replace(message_text, ?, '••••••'), raw_json = replace(raw_json, ?, '••••••') WHERE phone = ? AND created_at >= ?")
+    .bind(password, password, phone, since).run().catch(() => null);
+  await env.DB.prepare("UPDATE whatsapp_automation_cases SET summary = replace(summary, ?, '••••••') WHERE phone = ?").bind(password, phone).run().catch(() => null);
+}
+
+async function wifiCandidates(env, phone, mode) {
+  if (mode === "test") {
+    const testId = await fiberState(env, "wifi_test_onu");
+    return testId ? [{ id: String(testId), suspended: false, paid: false }] : [];
+  }
+  const services = await fiberServicesForPhone(env, phone);
+  return services.map(({ item, onu }) => ({ id: onu.external_id, suspended: onu.admin_status === "disabled" || item.monthStatus === "SUSPENDIDO", paid: item.monthStatus === "PAGADO" }));
+}
+
+// Devuelve true si el mensaje quedó atendido por este flujo; false deja que siga el bot normal (que lo pasa a una persona).
+async function handleWifiFlow(env, credentials, phone, message, isStaffPhone) {
+  if (!["text", "audio"].includes(message.type) || !env.DB || !smartOltBase(env)) return false;
+  try {
+    await wifiTables(env);
+    const mode = await fiberState(env, "wifi_change");
+    if (!(mode === "on" || (mode === "test" && isStaffPhone)) || !isBotOpenNow(env)) return false;
+    const text = message.type === "text" ? String(inboundMessageText(message) || "").trim() : "";
+    let session = await env.DB.prepare("SELECT step, data, started_at, updated_at FROM wifi_change_sessions WHERE phone = ?").bind(phone).first();
+    if (session && Date.now() - Number(session.updated_at) > WIFI_FLOW_TTL_MS) session = null;
+    if (!session && !wifiChangeRequest(text)) return false;
+
+    const say = async (reply) => { await sendBotReply(env, credentials, phone, reply, false); return true; };
+    const data = session ? JSON.parse(session.data) : { tries: 0 };
+    const since = session?.started_at || new Date(Date.now() - 5 * 60000).toISOString();
+    const save = async (step) => {
+      await env.DB.prepare(`INSERT INTO wifi_change_sessions (phone, step, data, started_at, updated_at) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(phone) DO UPDATE SET step = excluded.step, data = excluded.data, started_at = excluded.started_at, updated_at = excluded.updated_at`)
+        .bind(phone, step, JSON.stringify(data), since, Date.now()).run();
+    };
+    const close = async () => {
+      await env.DB.prepare("DELETE FROM wifi_change_sessions WHERE phone = ?").bind(phone).run();
+      await maskWifiPassword(env, phone, since, data.password);
+    };
+    const handOff = async (reason) => {
+      await close();
+      if (mode === "test") return say(`(prueba) No se pudo aplicar: ${reason}`);
+      await say("No pude hacer el cambio en tu equipo. Te comunico con una persona del equipo de BPGO para que lo haga. 🙏");
+      await setBotSessionMode(env, phone, "human", "bot_escalated");
+      const known = await getKnownAccountName(env, phone).catch(() => null);
+      await notifyStaff(env, credentials, "eduardo", "Incidencia técnica", known, phone, `El cliente quiere cambiar el WiFi y no se pudo desde el bot (${reason}).`, { sourceMessageId: message.id });
+      return true;
+    };
+    const chosen = () => data.options[data.index];
+    const askName = async () => {
+      data.tries = 0;
+      data.password = undefined;
+      await save("name");
+      return say(`¿Qué nombre quieres para tu red WiFi? Hoy se llama "${chosen().ssid24}". Si quieres mantenerlo, escribe "mismo". ${WIFI_CANCEL}`);
+    };
+    const askPassword = async () => {
+      data.tries = 0;
+      await save("password");
+      return say("Ahora escribe la clave nueva: mínimo 8 caracteres y sin espacios. Ojo con las mayúsculas.");
+    };
+    const askConfirm = async () => {
+      data.tries = 0;
+      await save("confirm");
+      const option = chosen();
+      const five = data.name && option.has5 ? `\n📶 La red de 5 GHz puede quedar como "${data.name}-5G"` : "";
+      return say(`Así quedará tu WiFi:\n📶 Nombre: ${data.name || `${option.ssid24} (sin cambios)`}${five}\n🔑 Clave: ${data.password}\n\nTus aparatos se desconectarán y tendrás que conectarlos de nuevo. ¿Confirmas? Responde SI o NO.`);
+    };
+
+    if (!session) {
+      const since24h = Date.now() - 24 * 60 * 60 * 1000;
+      const made = await env.DB.prepare("SELECT COUNT(*) AS n FROM wifi_change_log WHERE phone = ? AND result = 'ok' AND created_at >= ?").bind(phone, since24h).first();
+      if (mode !== "test" && Number(made?.n || 0) >= WIFI_CHANGES_PER_DAY) return false;
+      const candidates = await wifiCandidates(env, phone, mode);
+      if (!candidates.length) return false;
+      const active = candidates.filter((item) => !item.suspended);
+      if (!active.length) {
+        if (candidates.some((item) => item.paid)) return false;
+        return say(`Por ahora no puedo cambiar el WiFi porque el servicio figura suspendido por pago pendiente. Puedes pagar en ${PAYMENT_PAGE_URL} y, cuando quede registrado, escríbeme y lo cambiamos. 🙏`);
+      }
+      const options = [];
+      let failure = null;
+      for (const item of active) {
+        const settings = await readWifiSettings(env, item.id);
+        if (settings.ok) options.push({ id: item.id, ssid24: settings.ssid24, has5: settings.has5 });
+        else failure = settings.error;
+      }
+      if (!options.length) return mode === "test" ? handOff(failure) : false;
+      data.options = options;
+      data.index = 0;
+      if (options.length > 1) {
+        await save("choose");
+        return say(`¡Claro! Tienes más de un servicio. ¿Cuál quieres cambiar? Responde con el número:\n${options.map((item, index) => `${index + 1}. Red "${item.ssid24}"`).join("\n")}`);
+      }
+      const both = wifiBothFrom(text);
+      if (both) { Object.assign(data, both); return askConfirm(); }
+      await save("name");
+      return say(`¡Claro! Yo te ayudo a cambiarlo 🙌 ¿Qué nombre quieres para tu red WiFi? Hoy se llama "${options[0].ssid24}". Si quieres mantenerlo, escribe "mismo". ${WIFI_CANCEL}`);
+    }
+
+    if (message.type === "audio") return say("Por favor escríbelo, así no me equivoco en ninguna letra. ✍️");
+    const plain = wifiPlain(text).replace(/[.!¡]+$/g, "");
+    if (/^(?:cancelar|cancela|salir|olvidalo|dejalo|ya no)\b/.test(plain)) {
+      await close();
+      return say("Listo, no cambié nada. 👍");
+    }
+    // Cambió de tema: se suelta el flujo y contesta el bot normal. Un texto con forma de clave en el paso de la clave no es cambio de tema.
+    const offTopic = isHumanRequest(text) || isExecutiveQuickReply(text) || isRestartRequest(text) || describesNoInternet(text)
+      || (text.includes("?") && !(session.step === "password" && wifiPasswordFrom(text)))
+      || (session.step !== "password" && (mentionsBillingTopic(text) || hasExplicitPaymentIntent(text)));
+    if (offTopic) { await close(); return false; }
+    const retry = async (reply) => {
+      data.tries = Number(data.tries || 0) + 1;
+      if (data.tries >= 3) return handOff("no se entendió la respuesta del cliente");
+      await save(session.step);
+      return say(reply);
+    };
+
+    if (session.step === "choose") {
+      const index = Number(plain.match(/^\s*(\d)/)?.[1] || 0) - 1;
+      if (!data.options[index]) return retry(`Responde solo con el número de la red que quieres cambiar. ${WIFI_CANCEL}`);
+      data.index = index;
+      return askName();
+    }
+    if (session.step === "name") {
+      const both = wifiBothFrom(text);
+      if (both) { Object.assign(data, both); return askConfirm(); }
+      if (wifiKeepsName(text)) { data.name = null; return askPassword(); }
+      // "del wifi", "porfa": mensajes sueltos que siguen al pedido, no son un nombre.
+      const name = /^(?:(?:del?|de la|el|la)\s+)?(?:wifi|wi-fi|internet|red|clave|router)$|^(?:porfa|porfavor|por favor|gracias|hola|ok|ya|si)$/.test(plain) ? null : wifiNameFrom(text);
+      if (!name) return retry(`Escríbeme solo el nombre de la red (hasta 29 letras o números, sin símbolos raros), o "mismo" para mantenerlo.`);
+      data.name = name;
+      return askPassword();
+    }
+    if (session.step === "password") {
+      const password = wifiPasswordFrom(text);
+      if (!password) return retry("La clave debe tener entre 8 y 32 caracteres, sin espacios, tildes ni ñ. Escríbela otra vez, por favor.");
+      data.password = password;
+      return askConfirm();
+    }
+    // Quedó "aplicando" y nunca terminó (el Worker se cortó a medias): lo revisa una persona.
+    if (session.step === "running") return Date.now() - Number(session.updated_at) > 60000 ? handOff("el cambio quedó a medias") : true;
+    if (session.step !== "confirm") return false;
+    if (/^no\b/.test(plain)) {
+      await maskWifiPassword(env, phone, since, data.password);
+      return askName();
+    }
+    if (!/^(?:si+|sip|confirmo|si confirmo|confirmado|dale|ok|okey|oki|ya|correcto|de acuerdo|adelante|hazlo|si por ?favor|si porfa|👍)$/.test(plain)) {
+      return retry("Responde SI para aplicar el cambio, o NO para corregirlo.");
+    }
+    // Turno único: dos "si" seguidos no cambian el equipo dos veces.
+    const claim = await env.DB.prepare("UPDATE wifi_change_sessions SET step = 'running' WHERE phone = ? AND step = 'confirm'").bind(phone).run();
+    if (!claim.meta?.changes) return true;
+    const option = chosen();
+    await say("Estoy aplicando el cambio en tu equipo, dame un momento ⏳");
+    const startedAt = Date.now();
+    const applied = await applyWifiSettings(env, option.id, data.name, data.password);
+    await env.DB.prepare("INSERT INTO wifi_change_log (phone, external_id, ssid, result, ms, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .bind(phone, option.id, data.name || option.ssid24, applied.ok ? "ok" : String(applied.error), Date.now() - startedAt, Date.now()).run();
+    if (!applied.ok) return handOff(applied.partial ? `cambió la red 2.4 GHz pero no la de 5 GHz: ${applied.error}` : String(applied.error));
+    await say(`Listo ✅ Tu WiFi ya quedó cambiado.\n📶 ${applied.names.map((name) => `"${name}"`).join(" y ")}\nEn un par de minutos busca la red en tus aparatos y conéctate con la clave nueva. Si no aparece, escríbeme.`);
+    await close();
+    return true;
+  } catch (error) {
+    console.error("wifi_flow", String(error?.message || error).slice(0, 160));
+    return false;
+  }
 }
 
 // ================= Corte masivo (modo "cut") =================
