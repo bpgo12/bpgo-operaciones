@@ -1081,7 +1081,7 @@ async function buildBotContext(env, phone, fallbackName) {
   const phoneKey = String(phone || "").replace(/\D/g, "").slice(-8);
   const otherPaymentDate = billingOtherDatePhoneKeys(env).has(phoneKey) || (await billingExtraOtherDatePhoneKeys(env)).has(phoneKey);
   const sectorIncident = await activeSectorIncident(env, customer?.sector);
-  return { history, customer, faq, hasPendingReceipt: Boolean(pendingReceipt), otherPaymentDate, sectorIncident };
+  return { phone, history, customer, faq, hasPendingReceipt: Boolean(pendingReceipt), otherPaymentDate, sectorIncident };
 }
 
 async function fetchWhatsAppMediaBytes(credentials, mediaId) {
@@ -2712,6 +2712,12 @@ async function callBotResponder(env, context, inboundMessage, media) {
     const alreadyInformed = (context.history || []).some((item) => item.direction !== "inbound" && String(item.message_text || "").includes(SECTOR_INCIDENT_MARKER) && Date.parse(item.created_at) >= recent);
     return { action: "reply", text: sectorIncidentReply(context.sectorIncident.label, alreadyInformed) };
   }
+  // Cliente de fibra sin internet: se mira su equipo en SmartOLT antes de preguntar nada.
+  if (!media && inboundMessage?.type !== "image" && inboundMessage?.type !== "document"
+    && (describesNoInternet(inboundMessage?.text) || describesNoInternet(inboundBurstText(context.history, inboundMessage?.text)))) {
+    const fiber = await fiberCheckAction(env, context, inboundBurstText(context.history, inboundMessage?.text));
+    if (fiber) return fiber;
+  }
   // "¿Cuántos megas tengo?": se contesta con el plan de la planilla, sin mezclarlo con el diagnóstico.
   if (!media && inboundMessage?.type !== "image" && inboundMessage?.type !== "document" && context.customer?.plan && planSpeedQuestion(inboundMessage?.text)) {
     return { action: "reply", text: planSpeedReply(context.customer.plan, inboundMessage?.text) };
@@ -3702,7 +3708,7 @@ async function executeBotAction(env, credentials, phone, action, message) {
     action = action.action === "reply" ? { action: "escalate", reason: `bot_text_blocked_${textProblem}` } : { ...action, text: undefined };
   }
   // Pregunta de diagnóstico que el cliente ya contestó: no se repite. Si el cliente a su vez pregunta algo ("?"), se deja la respuesta del modelo.
-  if (action.action === "reply" && action.text && !attachmentOnly && !String(message.customerText || "").includes("?")) {
+  if (action.action === "reply" && action.text && !action.fiber && !attachmentOnly && !String(message.customerText || "").includes("?")) {
     const alreadySaid = await customerConversationText(env, phone).catch(() => "");
     if (repeatedDiagnosticQuestion(action.text, `${alreadySaid} | ${message.customerText || ""}`)) {
       // La rama de visita ya pregunta lo que falte (otro punto del diagnóstico, dirección, horario) o registra la visita si todo está cubierto.
@@ -3833,6 +3839,22 @@ async function executeBotAction(env, credentials, phone, action, message) {
     await sendBotReply(env, credentials, phone, explicit
       ? "Recibí tu comprobante 🙏 Cuéntanos, ¿a nombre de quién está el servicio?"
       : "Recibí la imagen 📎 ¿Es tu comprobante de pago?", preferAudio);
+    return;
+  }
+  // Visita pedida porque el propio equipo muestra la falla (sin señal de fibra o señal crítica): no hace falta interrogar al cliente.
+  if (action.action === "fiber_visit") {
+    await ensureWhatsAppBotTables(env);
+    const customer = await findCustomerForWhatsApp(env, phone, message.customerName);
+    const known = await getKnownAccountName(env, phone).catch(() => null) || (customer.matchedByPhone ? customer.name : null) || action.customerName;
+    const open = await env.DB.prepare("SELECT id FROM whatsapp_visit_requests WHERE phone = ? AND status = 'pending' AND created_at >= datetime('now', '-3 days') LIMIT 1").bind(phone).first();
+    await sendBotReply(env, credentials, phone, action.text, preferAudio);
+    if (!open) {
+      const visitRow = await env.DB.prepare(`INSERT INTO whatsapp_visit_requests (phone, customer_id, customer_name, reported_name, preferred_date, reason, status, created_at, transcript)
+        VALUES (?, ?, ?, ?, ?, ?, 'pending', datetime('now'), ?) RETURNING id`)
+        .bind(phone, customer.id || null, customer.name || known, known, null, action.reason, await buildRecentTranscript(env, phone)).first();
+      await notifyStaff(env, credentials, "eduardo", "Incidencia técnica", known, phone, `${action.reason} ${await buildIncidentSummary(env, phone, null, customer.address)}`, { visitRequestId: visitRow?.id, sourceMessageId: message.messageId });
+    }
+    await setBotSessionMode(env, phone, "human", "case_created_visit");
     return;
   }
   if (action.action === "visit_request") {
@@ -6746,6 +6768,235 @@ async function maybeReconcileServices(env) {
   return reconcileServices(env).catch(() => null);
 }
 
+// ================= Fibra: el bot mira el equipo del cliente y el sistema avisa las caídas (2026-12-30) =================
+// Solo sectores de fibra (SmartOLT). Los nodos MikroTik (MIKROTIK_NODES) no tienen ONU: siguen el diagnóstico de siempre.
+// El bot se enciende o apaga con la fila 'bot_onu_check' = 'on' en service_control_state (sin publicar de nuevo).
+const FIBER_CHECK_MARKER = "Revisé tu";
+const FIBER_CHECK_EVERY_MS = 30 * 60 * 1000;
+const FIBER_OUTAGE_EVERY_MS = 5 * 60 * 1000;
+const FIBER_OUTAGE_CONFIRM_MS = 4 * 60 * 1000; // debe verse en dos revisiones seguidas (evita avisos por parpadeos)
+const FIBER_OUTAGE_MIN_ONUS = 3;
+
+// El cliente dice que AHORA no tiene internet o anda mal (no contrataciones, descuentos, claves, cambios ni problemas ya resueltos).
+function describesNoInternet(text) {
+  const t = cyberNormalize(text).replace(/\s+/g, " ");
+  if (!t || t.length > 600) return false;
+  if (/\b(contratar|contratacion|contratado|instalar|instalacion|instalen|instalaron|cobertura|factibilidad|cotizar|planes|descuento|rebaja|cuanto (debo|se debe|tengo que pagar|va ser)|clave|contrasena|traslado|dar de baja|darme de baja|otro domicilio)\b/.test(t)) return false;
+  if (/\b(cambi\w+ (de |el |mi )?(plan|domicilio|casa|al)|pagina de pago|pagina web|selecciono pagar|webpay|no puedo (pagar|hacer (el pago|la transferencia)))\b/.test(t)) return false;
+  if (/\b(ya (llego|volvio|regreso|se (recupero|arreglo))|se recupero|todo bien|funciona bien|estamos bien|esta (bien|normal)|ahora (la senal )?es buena)\b/.test(t)) return false;
+  // Conversaciones de cobro o de algo pasado ("estuvimos tres días sin señal", "¿cuánto es la deuda?"), sugerencias y preguntas hipotéticas.
+  if (/\b(fueron|estuvimos|estuve|deuda|descuentos|la cuenta|tengo que pagar|tienen que haber sido|va suceder|mbps|megas|seria ideal|no hay problemas?|si hago)\b/.test(t)) return false;
+  const net = "(internet|inter|senal|conexion|wifi|wi ?fi|fibra|servicio de internet|router|modem)";
+  return [
+    "\\b(sin|no (tengo|tenemos|hay|ahi|ay|tiene|tienen|llega|a llegado|ha llegado|me llega)|sin acceso a) (nada de )?(el |la |mi )?(internet|inter\\b|senal|conexion|wifi|wi ?fi|acceso a internet)",
+    `\\b${net}\\b.{0,40}\\b(mal|mala|malo|malisim\\w*|pesim\\w*|pecim\\w*|caid[oa]|botad[oa]|lent[oa]s?|intermitent\\w+|fallando|debil)\\b`,
+    "\\b(mal|mala|malo|malisim[oa]|pesim[oa]|pecim[oa]|lent[oa]|lentitud|problemas? (con|de|en)) (la |el |mi |del |de la )?(internet|inter\\b|senal|conexion|wifi|wi ?fi|fibra)",
+    "\\bse (me )?(fue|cayo|callo|corta|corto|cae|va|acaba de ir|desconecto|pierde)\\b.{0,25}\\b(internet|senal|conexion|wifi|fibra)\\b",
+    "\\b(internet|senal|conexion|wifi|fibra)\\b.{0,25}\\bse (me )?(fue|cayo|callo|corta|corto|cae|va|pierde|desconecta)\\b",
+    "\\bluz(es)? (esta |se puso )?(en )?roj[ao]\\b|\\blos (en )?roj[ao]\\b|\\b(router|fibra|equipo|modem)\\b.{0,25}\\b(en )?rojo\\b|\\bparpadea(ndo)? (en )?rojo\\b",
+    "\\bno (me )?(funciona|anda|sirve) (el |la |mi )?(internet|wifi|wi ?fi|router|modem)\\b|\\b(internet|wifi|router)\\b.{0,30}\\bno (funciona|entrega|anda|sirve|se normaliza)\\b",
+    "\\bintermitencia\\b|^(esta )?(muy )?intermitente",
+    "\\b(internet|wifi|senal|servicio)\\b.{0,20}\\bcortad[oa]\\b|\\b(cortaron|cortado|tengo cortado|esta cortado) (el |mi |de )?(internet|wifi|servicio)\\b|\\bpague.{0,40}\\b(esta|sigue) cortado\\b|\\blo tengo cortado\\b",
+    "\\b(activen|activenme|me activen|me active|habiliten) (el |mi )?(internet|servicio|wifi)\\b",
+    "\\bcaid[oa] el (internet|wifi)\\b|\\bse (coloca|pone|puso) (muy |super )?lento\\b|^(si,? )?(esta |todo )(muy |super )?lento\\b|\\bsiguen? lentos?\\b",
+    "\\b(wifi|internet)\\b no (esta|aparece)\\b|\\bno (esta|aparece) (el |mi )?wifi\\b|\\bni tengo (wifi|internet|senal)\\b|\\b(internet|wifi)\\b.{0,30}\\bno .{0,25}funcionando\\b",
+    "\\b(que|k|q) (paso|pasa|pasara|sucede) con (el |la )?(internet|senal|wifi)\\b",
+    "\\b(se (cae|corta|va) (a cada rato|por ratos)|por ratos se (corta|va|cae)|a cada rato se (cae|corta|va))\\b",
+  ].some((pattern) => new RegExp(pattern).test(t));
+}
+
+async function fiberTables(env) {
+  await ensureServiceControlTables(env);
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS bot_onu_checks (id INTEGER PRIMARY KEY AUTOINCREMENT, phone TEXT NOT NULL, external_id TEXT, onu_name TEXT,
+    outcome TEXT NOT NULL, status TEXT, signal TEXT, raw TEXT, created_at TEXT DEFAULT (datetime('now')))`).run();
+  await env.DB.prepare(`CREATE TABLE IF NOT EXISTS fiber_outages (key TEXT PRIMARY KEY, kind TEXT, zone TEXT, affected INTEGER, total INTEGER, onus TEXT, names TEXT,
+    first_seen INTEGER NOT NULL, notified_at INTEGER)`).run();
+}
+
+async function fiberState(env, key) {
+  const row = await env.DB.prepare("SELECT value FROM service_control_state WHERE key = ?").bind(key).first();
+  return row?.value ?? null;
+}
+
+async function setFiberState(env, key, value) {
+  await env.DB.prepare("INSERT INTO service_control_state (key, value, updated_at) VALUES (?, ?, datetime('now')) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at")
+    .bind(key, String(value)).run();
+}
+
+// Servicios de fibra de ese teléfono, con sus ONU (según la lista guardada). Vacío si alguno es de nodo MikroTik o no hay equipo identificado.
+async function fiberServicesForPhone(env, phone) {
+  const wanted = normalizeComparablePhone(phone);
+  if (!wanted) return [];
+  const sheet = serviceSheetRows((await fetchFreshBillingSource(env)).rows);
+  if (!sheet.ok) return [];
+  const own = sheet.list.filter((item) => item.phone === wanted && !BILLING_HARD_CUT_PATTERN.test(item.accountStatus));
+  if (!own.length || own.some((item) => item.node)) return [];
+  await refreshSmartOltOnus(env).catch(() => null); // como máximo cada 5 minutos; así el estado de corte no está viejo
+  await applyServiceNameAliases(env, sheet.list).catch(() => []);
+  const result = [];
+  for (const item of own) {
+    const onus = (await env.DB.prepare("SELECT external_id, name, admin_status FROM smartolt_onus WHERE name_key = ?").bind(item.deviceKey).all()).results || [];
+    for (const onu of onus) if (!result.some((found) => found.onu.external_id === onu.external_id)) result.push({ item, onu });
+  }
+  return result.slice(0, 3);
+}
+
+const FIBER_SEVERITY = { suspended: 5, los: 4, power: 3, offline: 2, weak: 1, online: 0 };
+
+async function readOnuState(env, onu) {
+  if (onu.admin_status === "disabled") return { state: "suspended", status: "Disabled" };
+  const status = await smartOltCall(env, `/onu/get_onu_status/${encodeURIComponent(onu.external_id)}`);
+  if (!status.ok) return { state: null, error: status.error };
+  const label = String(status.payload?.onu_status || "");
+  const key = label.toLowerCase().replace(/[^a-z]/g, "");
+  const state = key === "online" ? "online" : key === "los" ? "los" : key === "powerfail" ? "power" : key === "offline" ? "offline" : null;
+  let signal = null;
+  if (state === "online") {
+    const read = await smartOltCall(env, `/onu/get_onu_signal/${encodeURIComponent(onu.external_id)}`);
+    signal = read.ok ? String(read.payload?.onu_signal || "") : null;
+  }
+  return { state: state === "online" && /critical/i.test(signal || "") ? "weak" : state, status: label, signal, raw: JSON.stringify(status.payload).slice(0, 400) };
+}
+
+function fiberOutageReply(outage) {
+  const place = outage.zone ? ` en ${outage.zone}` : " en tu sector";
+  return outage.kind === "power"
+    ? `${FIBER_CHECK_MARKER} equipo y está sin electricidad, igual que varios vecinos: parece un corte de luz${place}. Apenas vuelva la energía el internet se conecta solo. 🙏`
+    : `${FIBER_CHECK_MARKER} equipo y hay una falla en la red de fibra${place} que afecta a varios clientes. Nuestro equipo ya está avisado y trabajando en ella. Disculpa las molestias. 🙏`;
+}
+
+// Respuesta según lo que muestra el equipo. `said` = lo que el cliente ya contó en esta conversación (para no pedirle otra vez lo mismo).
+function fiberStateAction(result, context, said) {
+  const restarted = DIAGNOSTIC_STEPS.restart.said.test(said);
+  const where = DIAGNOSTIC_STEPS.devices.said.test(said) ? "¿Desde cuándo lo notas?" : "¿Te pasa en todos los dispositivos o solo en uno?";
+  if (result.state === "suspended") {
+    if (result.item.monthStatus === "PAGADO") return { action: "escalate", text: "Veo que tu servicio todavía figura suspendido. Te comunico con un agente para reactivarlo. 🙌", reason: "Figura PAGADO en la planilla pero el equipo sigue suspendido: revisar reconexión." };
+    if (context.hasPendingReceipt) return { action: "reply", text: `${FIBER_CHECK_MARKER} servicio y figura suspendido; tu comprobante está en revisión. Apenas se confirme el pago se reactiva. 🙏` };
+    return { action: "reply", text: `${FIBER_CHECK_MARKER} servicio y figura suspendido por pago pendiente. Puedes pagar en ${PAYMENT_PAGE_URL} y se reactiva cuando el pago quede registrado. Si ya pagaste, envíame el comprobante por acá. 🙏` };
+  }
+  if (result.state === "los") return { action: "fiber_visit", reason: "SmartOLT: el equipo no recibe señal de fibra (LOS).", text: `${FIBER_CHECK_MARKER} equipo y no le está llegando la señal de la fibra. Sin tirarlo, mira que el cable delgado de la fibra no esté suelto, doblado o cortado. Ya registré la solicitud de visita técnica y un agente te confirmará el horario. 🙌` };
+  if (result.state === "weak") return { action: "fiber_visit", reason: `SmartOLT: equipo conectado con señal de fibra crítica.`, text: `${FIBER_CHECK_MARKER} equipo: está conectado, pero la señal de fibra llega muy débil y eso causa lentitud o cortes. Ya registré la solicitud de visita técnica y un agente te confirmará el horario. 🙌` };
+  if (result.state === "power") return { action: "reply", text: `${FIBER_CHECK_MARKER} equipo y aparece sin electricidad 🔌. ¿Puedes ver que esté enchufado, con su cable de corriente bien puesto y el botón encendido? Si hay un corte de luz, se conecta solo cuando vuelva.` };
+  if (result.state === "offline") return { action: "reply", text: restarted
+    ? `${FIBER_CHECK_MARKER} equipo y aparece desconectado. ¿Qué luces ves encendidas ahora? ¿Alguna está en rojo o apagada? 💡`
+    : `${FIBER_CHECK_MARKER} equipo y aparece desconectado. Desenchúfalo de la corriente por 2 minutos, vuelve a conectarlo y cuéntame si mejora 🙏` };
+  if (result.state === "online") return { action: "reply", text: `${FIBER_CHECK_MARKER} equipo y está conectado a nuestra red con la fibra funcionando ✅. ${restarted
+    ? `Entonces el problema parece estar en el WiFi dentro de la casa. ${where}`
+    : `El problema puede estar en el WiFi dentro de la casa: desenchúfalo 2 minutos y vuelve a conectarlo. ${where}`}` };
+  return null;
+}
+
+// Devuelve la acción del bot según el equipo, o null para seguir el flujo normal (no es fibra, no se identifica el equipo, SmartOLT no responde).
+async function fiberCheckAction(env, context, text) {
+  if (!context.phone || !smartOltBase(env)) return null;
+  try {
+    await fiberTables(env);
+    if (await fiberState(env, "bot_onu_check") !== "on") return null;
+    const since = Date.now() - FIBER_CHECK_EVERY_MS;
+    if ((context.history || []).some((item) => item.direction !== "inbound" && String(item.message_text || "").startsWith(FIBER_CHECK_MARKER) && Date.parse(item.created_at) >= since)) return null;
+    const services = await fiberServicesForPhone(env, context.phone);
+    if (!services.length) return null;
+    const read = [];
+    for (const service of services) read.push({ ...service, ...(await readOnuState(env, service.onu)) });
+    // Si no se pudo leer algún equipo, no se afirma nada.
+    if (read.some((result) => !result.state)) return null;
+    // Teléfono compartido por servicios distintos con estados distintos: no se sabe de cuál habla.
+    if (new Set(read.map((result) => result.item.key)).size > 1 && new Set(read.map((result) => result.state)).size > 1) return null;
+    const worst = read.sort((a, b) => FIBER_SEVERITY[b.state] - FIBER_SEVERITY[a.state])[0];
+    const outages = (await env.DB.prepare("SELECT kind, zone, onus FROM fiber_outages WHERE notified_at IS NOT NULL").all()).results || [];
+    const outage = worst.state === "suspended" || worst.state === "online" ? null
+      : outages.find((row) => String(row.onus || "").split(",").includes(worst.onu.external_id));
+    const said = cyberNormalize((context.history || []).filter((item) => item.direction === "inbound").map((item) => item.message_text || "").concat(text).join(" | "));
+    const action = outage ? { action: "reply", text: fiberOutageReply(outage) } : fiberStateAction(worst, context, said);
+    Object.assign(action, { fiber: true, customerName: worst.item.name });
+    await env.DB.prepare("INSERT INTO bot_onu_checks (phone, external_id, onu_name, outcome, status, signal, raw) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .bind(context.phone, worst.onu.external_id, worst.onu.name, outage ? `outage_${outage.kind}` : worst.state, worst.status || null, worst.signal || null, worst.raw || null).run();
+    return action;
+  } catch (error) {
+    console.error("fiber_check_failed", String(error?.message || error));
+    return null;
+  }
+}
+
+// Caídas informadas por SmartOLT (get_outage_pons): aviso a Carlos y Eduardo cuando se confirman y cuando se recuperan.
+function outagePonList(payload) {
+  const list = [];
+  for (const section of Array.isArray(payload?.response?.sections) ? payload.response.sections : Object.values(payload?.response?.sections || {})) {
+    const kind = String(section?.key || "").toLowerCase() === "power" ? "power" : "fiber";
+    for (const group of section?.groups || []) for (const pon of group?.pons || []) {
+      const affected = Number(pon.los_count || 0) + Number(pon.power_count || 0) + Number(pon.offline_count || 0);
+      list.push({ key: `${pon.olt_id}:${pon.board}:${pon.port}`, kind, oltId: pon.olt_id, board: pon.board, port: pon.port,
+        zone: String(pon.zone_name || pon.pon_description || "").trim(), affected, total: Number(pon.total_onus || 0) });
+    }
+  }
+  return list;
+}
+
+async function fiberPonDown(env, pon) {
+  const result = await smartOltCall(env, `/onu/get_onus_statuses?olt_id=${encodeURIComponent(pon.oltId)}&board=${encodeURIComponent(pon.board)}&port=${encodeURIComponent(pon.port)}`);
+  const all = result.payload?.response || result.payload?.onus || result.payload?.data || [];
+  return result.ok && Array.isArray(all) ? all.filter((onu) => !/^online$/i.test(String(onu.status || ""))) : [];
+}
+
+async function monitorFiberOutages(env, now = Date.now()) {
+  if (!smartOltBase(env)) return null;
+  await fiberTables(env);
+  await runSmartOltProbe(env);
+  const turn = await env.DB.prepare(`INSERT INTO service_control_state (key, value, updated_at) VALUES ('outage_check', ?, datetime('now'))
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at WHERE CAST(service_control_state.value AS INTEGER) <= ?`)
+    .bind(String(now), now - FIBER_OUTAGE_EVERY_MS).run();
+  if (!turn.meta?.changes) return null;
+  const result = await smartOltCall(env, "/system/get_outage_pons");
+  await setFiberState(env, "outage_raw", JSON.stringify(result.payload ?? { error: result.error }).slice(0, 20000));
+  if (!result.ok) return { ok: false, error: result.error };
+  if (await fiberState(env, "fiber_alerts") !== "on") return { ok: true, alerts: "off" };
+  const current = outagePonList(result.payload).filter((pon) => pon.affected >= FIBER_OUTAGE_MIN_ONUS);
+  const known = new Map(((await env.DB.prepare("SELECT * FROM fiber_outages").all()).results || []).map((row) => [row.key, row]));
+  const credentials = await getWhatsAppCredentials(env);
+  const tell = async (row, title, summary, stamp) => {
+    // Los cortes de luz solo van a Carlos: no requieren técnico.
+    for (const role of row.kind === "power" ? ["carlos"] : ["carlos", "eduardo"]) {
+      await notifyStaff(env, credentials, role, title, row.zone || "Fibra", "interno", summary, { sourceMessageId: `fiber:${row.key}:${stamp}` });
+    }
+  };
+  for (const pon of current) {
+    const row = known.get(pon.key);
+    known.delete(pon.key);
+    if (!row) {
+      await env.DB.prepare("INSERT OR IGNORE INTO fiber_outages (key, kind, zone, affected, total, first_seen) VALUES (?, ?, ?, ?, ?, ?)")
+        .bind(pon.key, pon.kind, pon.zone, pon.affected, pon.total, now).run();
+      continue;
+    }
+    if (row.notified_at || now - row.first_seen < FIBER_OUTAGE_CONFIRM_MS) continue;
+    const cut = new Set(((await env.DB.prepare("SELECT external_id FROM smartolt_onus WHERE admin_status = 'disabled'").all()).results || []).map((onu) => onu.external_id));
+    const down = (await fiberPonDown(env, pon)).filter((onu) => !cut.has(onu.unique_external_id));
+    if (down.length < FIBER_OUTAGE_MIN_ONUS) continue;
+    const names = down.map((onu) => String(onu.name || "").replace(/^\s*BP\d+\s*-\s*SIN\d+\s*-\s*/i, "")).filter(Boolean);
+    const claim = await env.DB.prepare("UPDATE fiber_outages SET kind = ?, zone = ?, affected = ?, total = ?, onus = ?, names = ?, notified_at = ? WHERE key = ? AND notified_at IS NULL")
+      .bind(pon.kind, pon.zone, down.length, pon.total, down.map((onu) => onu.unique_external_id).join(","), names.join(", ").slice(0, 1500), now, pon.key).run();
+    if (!claim.meta?.changes) continue;
+    await tell(pon, pon.kind === "power" ? "Corte de luz en el sector" : "Caída de fibra",
+      `${down.length} de ${pon.total} equipos sin conexión desde las ${chileClock(row.first_seen)} (placa ${pon.board}, puerto ${pon.port}). ${names.slice(0, 8).join(", ")}`, row.first_seen);
+  }
+  // Lo que ya no aparece se recuperó; solo se avisa si se había avisado la caída.
+  for (const row of known.values()) {
+    const gone = await env.DB.prepare("DELETE FROM fiber_outages WHERE key = ?").bind(row.key).run();
+    if (gone.meta?.changes && row.notified_at) await tell(row, "Sector recuperado", `Volvió la conexión. Estuvo caído desde las ${chileClock(row.first_seen)}, ${Math.max(1, Math.round((now - row.first_seen) / 60000))} minutos.`, `fin:${row.first_seen}`);
+  }
+  await flushQueuedStaffNotifications(env).catch(() => null);
+  return { ok: true, outages: current.length };
+}
+
+// Consulta de solo lectura a SmartOLT pedida escribiendo la fila 'smartolt_probe' (para revisar las respuestas reales del equipo).
+async function runSmartOltProbe(env) {
+  const path = await fiberState(env, "smartolt_probe");
+  if (!path) return;
+  await env.DB.prepare("DELETE FROM service_control_state WHERE key = 'smartolt_probe'").run();
+  const allowed = /^\/(onu\/get_onu_(status|signal)\/[\w.-]+|onu\/get_onus_statuses\?[\w=&]+|system\/get_outage_pons)$/.test(path);
+  const result = allowed ? await smartOltCall(env, path) : { error: "consulta no permitida" };
+  await setFiberState(env, "smartolt_probe_result", JSON.stringify({ path, ok: result.ok, error: result.error, payload: result.payload }).slice(0, 20000));
+}
+
 // ================= Corte masivo (modo "cut") =================
 // Regla (Carlos, 2026-12-07): 60 minutos después del mensaje del día 23 se corta a quien siga sin pagar. Antes de cortar se anuncia la lista a Carlos
 // (WhatsApp + barra en el panel) y hay un freno: el botón Detener. Nunca se corta: a los excluidos (SERVICE_CUT_EXCLUDE, secreto), a quien figura PAGADO o
@@ -7154,6 +7405,7 @@ async function handleServiceControlRoute(request, env, url, ctx) {
         ctx.waitUntil(maybeReconcileServices(env).catch(() => null));
         ctx.waitUntil(maybeAdvanceServiceCut(env).catch(() => null));
         ctx.waitUntil(runDecemberNotice(env).catch(() => null));
+        ctx.waitUntil(monitorFiberOutages(env).catch(() => null));
       }
       const rows = (await env.DB.prepare("SELECT id, action, username, target_profile FROM service_actions WHERE system = 'mikrotik' AND node = ? AND status = 'pending' ORDER BY id LIMIT 20").bind(node).all()).results || [];
       const safe = (value) => /^[A-Za-z0-9._ À-ÿ-]+$/.test(String(value || "")) && !/^\s|\s$/.test(String(value || ""));
