@@ -51,10 +51,18 @@ const onus = [["SN1", "ANA PRUEBA"], ["SN2", "BETO PRUEBA"], ["SN3", "CARLA PRUE
       if (route === "/onu/get_all_onus_details") return reply({ status: true, onus: onus.map(([id, name]) => ({ unique_external_id: id, name, administrative_status: "Enabled" })) });
       const id = route.split("/").pop();
       if (route.startsWith("/onu/get_wifi_settings/")) return reply({ status: true, wifi_settings: ["2.4", "5"].map((band) => ({ port: band === "5" ? "wifi_0/5" : "wifi_0/1", band: `${band}GHz`, primary: band === "2.4", status: "enabled", ssid: radios[id][band].ssid })) });
+      if (route.startsWith("/onu/get_onu_wifi_ports/")) return reply({ status: true, wifi_ports: [{ port: "wifi_0/5", band: "5GHz", mode: radios[id].mode5 || "LAN", ssid: radios[id]["5"].ssid, password: radios[id]["5"].password }] });
+      if (route.startsWith("/onu/set_wifi_port_lan/")) {
+        const form = Object.fromEntries(new URLSearchParams(String(options.body)));
+        writes.push({ id, port: form.wifi_port, ssid: form.ssid, password: form.password });
+        Object.assign(radios[id]["5"], { ssid: form.ssid, password: form.password });
+        return reply({ status: true });
+      }
       if (route.startsWith("/onu/set_wifi_settings/")) {
         const form = Object.fromEntries(new URLSearchParams(String(options.body)));
         writes.push({ id, ...form });
         if (radios[id].fail) return reply({ status: false, error_code: radios[id].fail }, 409);
+        if (radios[id].mesh && form.band === "5") return reply({ status: false, error_code: "wifi_mesh_backhaul_managed_by_cpe" }, 400);
         for (const band of radios[id].linked ? ["2.4", "5"] : [form.band]) Object.assign(radios[id][band], form.ssid ? { ssid: form.ssid } : {}, { password: form.password });
         return reply({ status: true, response_code: "success" });
       }
@@ -169,6 +177,30 @@ const onus = [["SN1", "ANA PRUEBA"], ["SN2", "BETO PRUEBA"], ["SN3", "CARLA PRUE
   step = await say("56911110001", "cancelar");
   assert.match(step.replies, /no cambié nada/);
   assert.equal(writes.length, 0);
+
+  // Equipo con red mesh: la de 5 GHz se cambia por su puerto.
+  writes.length = 0;
+  sqlite.exec("DELETE FROM wifi_change_log");
+  radios.SN4.mesh = true;
+  await say("56933330003", "quiero cambiar la clave del wifi");
+  await say("56933330003", "2");
+  await say("56933330003", "Bodega");
+  await say("56933330003", "Bodega2027");
+  step = await say("56933330003", "si");
+  assert.match(step.replies, /Listo ✅/);
+  assert.deepEqual([radios.SN4["5"].ssid, radios.SN4["5"].password, writes.at(-1).port], ["Bodega-5G", "Bodega2027", "wifi_0/5"]);
+  // Si ese puerto no está en modo LAN no se toca y pasa a una persona (aquí en prueba, para no contar otro aviso).
+  radios.OFI.mesh = true;
+  radios.OFI.mode5 = "Access";
+  setState("wifi_change", "test");
+  writes.length = 0;
+  await say("56911119999", "quiero cambiar la clave del wifi", true);
+  await say("56911119999", "mismo", true);
+  await say("56911119999", "Otra2027x", true);
+  step = await say("56911119999", "si", true);
+  assert.match(step.replies, /2\.4 GHz pero no la de 5 GHz/);
+  assert.equal(writes.some((item) => item.port), false);
+  setState("wifi_change", "on");
 
   // SmartOLT rechaza: nunca dice "listo", pasa a una persona y avisa al técnico.
   radios.SN1.fail = "onu_offline";

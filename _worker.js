@@ -6994,9 +6994,9 @@ async function runSmartOltProbe(env) {
   const path = await fiberState(env, "smartolt_probe");
   if (!path) return;
   await env.DB.prepare("DELETE FROM service_control_state WHERE key = 'smartolt_probe'").run();
-  const allowed = /^\/(onu\/get_onu_(status|signal)\/[\w.-]+|onu\/get_onus_statuses\?[\w=&]+|system\/get_outage_pons|onu\/get_wifi_settings\/[\w.-]+(\?live=1)?)$/.test(path);
+  const allowed = /^\/(onu\/get_onu_(status|signal)\/[\w.-]+|onu\/get_onus_statuses\?[\w=&]+|system\/get_outage_pons|onu\/get_wifi_settings\/[\w.-]+(\?live=1)?|onu\/get_onu_wifi_ports\/[\w.-]+)$/.test(path);
   const result = allowed ? await smartOltCall(env, path) : { error: "consulta no permitida" };
-  await setFiberState(env, "smartolt_probe_result", JSON.stringify({ path, ok: result.ok, error: result.error, payload: result.payload }).slice(0, 20000));
+  await setFiberState(env, "smartolt_probe_result", JSON.stringify({ path, ok: result.ok, error: result.error, payload: result.payload }, (key, value) => (/passw|psk|secret/i.test(key) && value ? "(oculta)" : value)).slice(0, 20000));
 }
 
 // ================= Cambio de nombre y clave del WiFi por WhatsApp =================
@@ -7069,7 +7069,17 @@ async function readWifiSettings(env, externalId) {
   // En el equipo real la red de 5 GHz viene con "primary": false; la principal de la banda es la marcada o la de puerto más bajo.
   const number = (item) => Number(String(item.port || "").match(/(\d+)$/)?.[1] || 99);
   const five = enabled("5").sort((a, b) => Number(Boolean(b.primary)) - Number(Boolean(a.primary)) || number(a) - number(b))[0];
-  return { ok: true, ssid24: String(two.ssid || two.reported_ssid || ""), has5: Boolean(five), ssid5: five ? String(five.ssid || five.reported_ssid || "") : "" };
+  return { ok: true, ssid24: String(two.ssid || two.reported_ssid || ""), has5: Boolean(five), ssid5: five ? String(five.ssid || five.reported_ssid || "") : "", port5: five ? String(five.port || "") : "" };
+}
+
+// En equipos con red mesh, la principal de 5 GHz la administra el propio equipo y SmartOLT la rechaza; la red visible se cambia por su puerto.
+// set_wifi_port_lan deja el puerto en modo LAN: solo se usa si ya está así.
+async function setWifiPortLan(env, externalId, port, ssid, password) {
+  const ports = await smartOltCall(env, `/onu/get_onu_wifi_ports/${encodeURIComponent(externalId)}`);
+  const current = (Array.isArray(ports.payload?.wifi_ports) ? ports.payload.wifi_ports : []).find((item) => item.port === port);
+  if (!current || String(current.mode || "").toUpperCase() !== "LAN") return "puerto_5g_no_disponible";
+  const result = await smartOltCall(env, `/onu/set_wifi_port_lan/${encodeURIComponent(externalId)}`, "POST", { wifi_port: port, dhcp: "No control", ssid, password, authentication_mode: "WPA2" });
+  return result.ok ? null : String(result.payload?.error_code || result.payload?.error || result.error || "error").slice(0, 120);
 }
 
 // name = null conserva los nombres actuales y solo cambia la clave.
@@ -7095,7 +7105,8 @@ async function applyWifiSettings(env, externalId, name, password) {
     const after = await readWifiSettings(env, externalId);
     if (after.ok && after.ssid5 === name && before.ssid5 !== name) return done(name, name);
   }
-  const second = await set("5", name ? `${name}-5G` : null);
+  let second = await set("5", name ? `${name}-5G` : null);
+  if (second === "wifi_mesh_backhaul_managed_by_cpe") second = await setWifiPortLan(env, externalId, before.port5, name ? `${name}-5G` : before.ssid5, password);
   if (second && second !== "wifi_band_not_found") return { ok: false, error: `5GHz ${second}`, partial: true };
   return done(name || before.ssid24, second ? "" : name ? `${name}-5G` : before.ssid5);
 }
